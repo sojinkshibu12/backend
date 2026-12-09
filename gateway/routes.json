@@ -1,0 +1,32 @@
+{
+  "listen": "127.0.0.1:8022",
+  "upstreams": {
+    "identity": "http://127.0.0.1:8021"
+  },
+  "jwks": {
+    "url": "http://127.0.0.1:8021/.well-known/jwks.json",
+    "issuer": "ledgerline-identity",
+    "audience": "wallet",
+    "refresh_interval": "30s",
+    "max_age": "5m",
+    "timeout": "3s"
+  },
+  "cors_origins": ["http://localhost:8020", "http://127.0.0.1:8020"],
+  "max_body_bytes": 65536,
+  "upstream_timeout": "8s",
+  "rate_limit": {
+    "ip_requests_per_second": 20,
+    "ip_burst": 40,
+    "user_requests_per_second": 10,
+    "user_burst": 20
+  },
+  "routes": [
+    {"method": "POST", "path": "/api/users", "upstream": "identity", "auth": "public"},
+    {"method": "POST", "path": "/api/session", "upstream": "identity", "auth": "public"},
+    {"method": "POST", "path": "/api/session/refresh", "upstream": "identity", "auth": "public"},
+    {"method": "DELETE", "path": "/api/session", "upstream": "identity", "auth": "public"},
+    {"method": "GET", "path": "/api/session", "upstream": "identity", "auth": "required"},
+    {"method": "GET", "path": "/api/admin/session", "upstream": "identity", "auth": "required"},
+    {"method": "GET", "path": "/.well-known/jwks.json", "upstream": "identity", "auth": "public"}
+  ]
+}

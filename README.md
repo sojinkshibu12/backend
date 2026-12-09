@@ -4,7 +4,7 @@ Ledgerline is a wallet portal and Go API. Register and sign in to manage currenc
 
 ## How the project fits together
 
-[`go.work`](go.work) connects four Go modules. [`api/main.go`](api/main.go) serves the browser app and API on the same origin and starts the Kafka publisher and consumer. Docker Compose runs the infrastructure, and `go run ./api` runs the Go process on your machine.
+[`go.work`](go.work) connects five Go modules. [`api/main.go`](api/main.go) serves the browser app and API on the same origin and starts the Kafka publisher and consumer. The standalone gateway forwards configured Identity routes to the Identity service. Docker Compose runs the infrastructure, and `go run ./api` runs the wallet process on your machine.
 
 ```mermaid
 flowchart LR
@@ -25,6 +25,7 @@ flowchart LR
 | Module | Responsibility | Where to start |
 | --- | --- | --- |
 | `api/` | Serves the dashboard, verifies JWTs, integrates Stripe and FX quotes, and runs Kafka workers. Also contains two database smoke commands. | [api/main.go](api/main.go), [frontend](api/web) |
+| `gateway/` | Routes requests to Identity, validates access JWTs at the edge, and applies correlation IDs, CORS, body limits, and per-user and per-IP rate limits. | [gateway entry point](gateway/main.go), [route table](gateway/routes.json) |
 | `users/` | Implements identity, password hashing, Ed25519 access tokens, roles, and refresh rotation. Runs as a standalone service or inside the wallet API. | [identity main](users/cmd/identity/main.go), [OpenAPI](users/identity/openapi.yaml), [users migrations](users/db/migrations) |
 | `account/` | Implements wallet creation, ownership checks, transaction posting, balance queries, reconciliation, and Kafka publishing. | [HTTP handlers](account/handler/http.go), [transaction service](account/transaction/service.go) |
 | `payments/` | Defines tables and queries for payments, payment events, refunds, idempotency, and a separate outbox. | [payments migrations](payments/db/migrations), [payments smoke command](api/cmd/checkpayments/main.go) |
@@ -266,6 +267,26 @@ $env:TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE = '/var/run/docker.sock'
 go test -tags integration ./users/identity
 ```
 
+### Run the API gateway
+
+Start standalone Identity on port `8021`, then start the gateway in a second terminal. The gateway listens on `8022`.
+
+```powershell
+go run ./gateway
+```
+
+In a third terminal, check readiness with `Invoke-RestMethod http://localhost:8022/readyz`. The bundled [gateway configuration](gateway/routes.json) forwards registration, login, logout, refresh, and JWKS requests publicly. Profile and admin profile requests require a valid Ed25519 access JWT. Requests can use a bearer token or the `wallet_session` cookie. The gateway strips caller-supplied identity headers and adds a verified UUID in `X-User-ID` and comma-separated roles in `X-User-Roles` on protected routes. Identity still applies its own authorization rules.
+
+Set `GATEWAY_CONFIG` to a JSON file based on the bundled configuration to change upstreams, routes, origins, or limits. Every route specifies an HTTP method, literal path, named upstream, and `public` or `required` auth mode. Restart the gateway after editing the file. `GATEWAY_HTTP_ADDR` overrides the listener address. Wallet and Stripe routes continue to use the wallet API on `8020`.
+
+The gateway accepts a valid `X-Correlation-ID` or generates a new one, and sends it to the upstream and back to the client. Its defaults allow CORS from the local wallet origins, cap request bodies at 64 KiB, and give upstream requests eight seconds. The gateway refreshes JWKS every 30 seconds and stops accepting protected requests if verification keys have been unavailable for five minutes. `/readyz` reflects key availability. Use an HTTPS upstream and JWKS URL outside a local trusted network.
+
+The in-memory buckets limit every routed request by connection IP and protected requests by verified user ID. Counters reset when the gateway restarts and are specific to each instance. The gateway identifies clients by the direct connection IP, so traffic through another proxy shares that proxy's IP bucket. The gateway integration suite uses local HTTP backends and requires neither Docker nor a database.
+
+```powershell
+go test ./gateway/...
+```
+
 ### Workspace commands
 
 | Command | Purpose |
@@ -280,10 +301,10 @@ go test -tags integration ./users/identity
 
 The smoke commands use the built-in local connection strings and persist sample records. Each module's `sqlc.yaml` points sqlc at its migrations and SQL queries. To regenerate a single module, run `sqlc generate` from that module's directory. Goose targets also include `down` to roll back one migration and `reset` to roll back all applied migrations for the selected database. Rollbacks can remove data.
 
-Run the Go suite from the repository root. The explicit patterns cover all four workspace modules.
+Run the Go suite from the repository root. The explicit patterns cover all five workspace modules.
 
 ```powershell
-go test ./account/... ./api/... ./payments/... ./users/...
+go test ./account/... ./api/... ./gateway/... ./payments/... ./users/...
 ```
 
 Unit tests cover transaction input validation and ledger balancing. To exercise PostgreSQL, apply the accounts migrations, then run the suite with an accounts database URL and verbose output.

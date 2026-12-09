@@ -68,7 +68,7 @@ sqlc:
 .PHONY: test api
 
 test:
-	"C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -Command "$$env:ACCOUNTS_DATABASE_URL='$(ACCOUNTS_URL)'; $$env:USERS_DATABASE_URL='$(USERS_URL)'; $$env:PAYMENTS_DATABASE_URL='$(PAYMENTS_URL)'; go test ./account/... ./api/... ./payments/... ./users/..."
+	"C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -Command "$$env:ACCOUNTS_DATABASE_URL='$(ACCOUNTS_URL)'; $$env:USERS_DATABASE_URL='$(USERS_URL)'; $$env:PAYMENTS_DATABASE_URL='$(PAYMENTS_URL)'; go test ./account/... ./api/... ./gateway/... ./payments/... ./users/..."
 
 # Sync module dependencies across the workspace
 work-sync:
