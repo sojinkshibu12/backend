@@ -11,11 +11,18 @@ import (
 )
 
 type Querier interface {
+	CreateRefreshFamily(ctx context.Context, arg CreateRefreshFamilyParams) error
+	CreateRefreshToken(ctx context.Context, arg CreateRefreshTokenParams) (RefreshToken, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
 	DeleteUser(ctx context.Context, id uuid.UUID) error
+	GetRefreshToken(ctx context.Context, tokenHash string) (RefreshToken, error)
 	GetUserByEmail(ctx context.Context, email string) (User, error)
 	GetUserByID(ctx context.Context, id uuid.UUID) (User, error)
 	ListUsers(ctx context.Context, arg ListUsersParams) ([]User, error)
+	LockRefreshFamily(ctx context.Context, id uuid.UUID) (RefreshTokenFamily, error)
+	ReplaceRefreshToken(ctx context.Context, arg ReplaceRefreshTokenParams) error
+	RevokeFamilyTokens(ctx context.Context, familyID uuid.UUID) error
+	RevokeRefreshFamily(ctx context.Context, id uuid.UUID) error
 	UpdateLastLogin(ctx context.Context, id uuid.UUID) error
 	UpdateUserPassword(ctx context.Context, arg UpdateUserPasswordParams) error
 	UpdateUserStatus(ctx context.Context, arg UpdateUserStatusParams) error

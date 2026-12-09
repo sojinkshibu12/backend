@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/sojinkshibu/go-backend/account/logging"
+	"github.com/sojinkshibu/go-backend/users/identity"
 )
 
 const checkoutScope = "stripe.checkout"
@@ -43,10 +44,11 @@ type stripeObject struct {
 	Metadata      map[string]string `json:"metadata"`
 }
 
-func configurePayments(ctx context.Context, mux *http.ServeMux, auth sessions, origin *url.URL) (func(), error) {
-	key, secret := os.Getenv("STRIPE_SECRET_KEY"), os.Getenv("STRIPE_WEBHOOK_SECRET")
+func configurePayments(ctx context.Context, mux *http.ServeMux, auth *identity.Service, origin *url.URL) (func(), error) {
+	key := strings.TrimSpace(os.Getenv("STRIPE_SECRET_KEY"))
+	secret := strings.TrimSpace(os.Getenv("STRIPE_WEBHOOK_SECRET"))
 	if key == "" && secret == "" {
-		mux.HandleFunc("GET /api/payments", auth.protect(func(w http.ResponseWriter, _ *http.Request, _ uuid.UUID) {
+		mux.HandleFunc("GET /api/payments", auth.Protect(func(w http.ResponseWriter, _ *http.Request, _ uuid.UUID) {
 			writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "payments": []any{}})
 		}))
 		return func() {}, nil
@@ -68,23 +70,28 @@ func configurePayments(ctx context.Context, mux *http.ServeMux, auth sessions, o
 		Timeout:       8 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}, key: key, secret: secret, origin: origin.String()}
-	mux.HandleFunc("GET /api/payments", auth.protect(p.list))
-	mux.HandleFunc("POST /api/payments", auth.protect(p.checkout))
-	mux.HandleFunc("POST /api/payments/{id}/refund", auth.protect(p.refund))
-	mux.HandleFunc("POST /api/payments/{id}/cancel", auth.protect(p.cancel))
+	mux.HandleFunc("GET /api/payments", auth.Protect(p.list))
+	mux.HandleFunc("POST /api/payments", auth.Protect(p.checkout))
+	mux.HandleFunc("POST /api/payments/{id}/refund", auth.Protect(p.refund))
+	mux.HandleFunc("POST /api/payments/{id}/cancel", auth.Protect(p.cancel))
+	mux.HandleFunc("POST /api/payments/{id}/refresh", auth.Protect(p.refreshCheckout))
 	mux.HandleFunc("POST /api/webhooks/stripe", p.webhook)
 	return pool.Close, nil
 }
 
 func (p stripePayments) post(ctx context.Context, endpoint, idempotency string, values url.Values) (stripeObject, error) {
-	var result stripeObject
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.stripe.com/v1/"+endpoint, strings.NewReader(values.Encode()))
 	if err != nil {
-		return result, err
+		return stripeObject{}, err
 	}
-	req.SetBasicAuth(p.key, "")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Idempotency-Key", idempotency)
+	return p.do(req)
+}
+
+func (p stripePayments) do(req *http.Request) (stripeObject, error) {
+	var result stripeObject
+	req.SetBasicAuth(p.key, "")
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return result, err
@@ -222,6 +229,79 @@ func (p stripePayments) checkout(w http.ResponseWriter, r *http.Request, owner u
 func validCheckoutURL(raw string) bool {
 	target, err := url.Parse(raw)
 	return err == nil && target.Scheme == "https" && target.Host == "checkout.stripe.com" && target.User == nil
+}
+
+func (p stripePayments) refreshCheckout(w http.ResponseWriter, r *http.Request, owner uuid.UUID) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		paymentError(w, http.StatusNotFound, "Payment not found.")
+		return
+	}
+	ctx := r.Context()
+	var sessionID *string
+	var status, currency string
+	var amount int64
+	err = p.db.QueryRow(ctx, `SELECT stripe_session_id,status,currency,amount_minor FROM payments
+		WHERE id=$1 AND customer_id=$2 AND idempotency_scope=$3`, id, owner, checkoutScope).
+		Scan(&sessionID, &status, &currency, &amount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		paymentError(w, http.StatusNotFound, "Payment not found.")
+		return
+	}
+	if err != nil {
+		paymentDBError(w, r, err)
+		return
+	}
+	if status != "pending" || sessionID == nil {
+		writeJSON(w, http.StatusOK, map[string]string{"status": status})
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.stripe.com/v1/checkout/sessions/"+url.PathEscape(*sessionID), nil)
+	if err != nil {
+		paymentError(w, http.StatusBadGateway, "Stripe checkout details are unavailable.")
+		return
+	}
+	checkout, err := p.do(req)
+	if err != nil {
+		paymentError(w, http.StatusBadGateway, "Stripe could not confirm this checkout. Check that it belongs to the configured Stripe sandbox.")
+		return
+	}
+	if checkout.ID != *sessionID || checkout.Metadata["payment_id"] != id.String() ||
+		checkout.AmountTotal != amount || !strings.EqualFold(checkout.Currency, currency) {
+		logging.RequestLogger(ctx).Warn("Stripe checkout details did not match payment", "payment_id", id)
+		paymentError(w, http.StatusBadGateway, "Stripe returned details that did not match this checkout.")
+		return
+	}
+	if checkout.PaymentStatus == "paid" && checkout.PaymentIntent != "" {
+		err = p.recordCapturedCheckout(ctx, checkout, id)
+	} else if checkout.Status == "expired" {
+		err = p.recordExpiredCheckout(ctx, checkout, id)
+	}
+	if err == nil {
+		err = p.db.QueryRow(ctx, `SELECT status FROM payments WHERE id=$1`, id).Scan(&status)
+	}
+	if err != nil {
+		paymentDBError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": status})
+}
+
+func (p stripePayments) recordCapturedCheckout(ctx context.Context, checkout stripeObject, id uuid.UUID) error {
+	_, err := p.db.Exec(ctx, `UPDATE payments SET status='captured',stripe_session_id=$2,
+		stripe_intent_id=$3,stripe_checkout_url=NULL WHERE id=$1 AND idempotency_scope=$4
+		AND amount_minor=$5 AND currency=$6 AND status IN ('pending','captured')
+		AND (stripe_session_id IS NULL OR stripe_session_id=$2)
+		AND (stripe_intent_id IS NULL OR stripe_intent_id=$3)`,
+		id, checkout.ID, checkout.PaymentIntent, checkoutScope, checkout.AmountTotal, strings.ToUpper(checkout.Currency))
+	return err
+}
+
+func (p stripePayments) recordExpiredCheckout(ctx context.Context, checkout stripeObject, id uuid.UUID) error {
+	_, err := p.db.Exec(ctx, `UPDATE payments SET status='canceled',stripe_checkout_url=NULL
+		WHERE id=$1 AND idempotency_scope=$2 AND status='pending'
+		AND (stripe_session_id IS NULL OR stripe_session_id=$3)`, id, checkoutScope, checkout.ID)
+	return err
 }
 
 func (p stripePayments) cancel(w http.ResponseWriter, r *http.Request, owner uuid.UUID) {
@@ -381,8 +461,15 @@ func validStripeSignature(secret, header string, body []byte, now time.Time) boo
 }
 
 func (p stripePayments) webhook(w http.ResponseWriter, r *http.Request) {
+	logger := logging.RequestLogger(r.Context())
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 512<<10))
-	if err != nil || !validStripeSignature(p.secret, r.Header.Get("Stripe-Signature"), body, time.Now()) {
+	if err != nil {
+		logger.Warn("could not read Stripe webhook body")
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if !validStripeSignature(p.secret, r.Header.Get("Stripe-Signature"), body, time.Now()) {
+		logger.Warn("Stripe webhook signature verification failed")
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -393,7 +480,13 @@ func (p stripePayments) webhook(w http.ResponseWriter, r *http.Request) {
 			Object stripeObject `json:"object"`
 		} `json:"data"`
 	}
-	if json.Unmarshal(body, &event) != nil || event.Live != strings.Contains(p.key, "_live_") {
+	if json.Unmarshal(body, &event) != nil {
+		logger.Warn("Stripe webhook payload is invalid")
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if event.Live != strings.Contains(p.key, "_live_") {
+		logger.Warn("Stripe webhook mode does not match the configured API key")
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -405,16 +498,9 @@ func (p stripePayments) webhook(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case parseErr != nil || object.ID == "":
 		case event.Type == "checkout.session.expired":
-			_, err = p.db.Exec(ctx, `UPDATE payments SET status='canceled',stripe_checkout_url=NULL
-				WHERE id=$1 AND idempotency_scope=$2 AND status='pending'
-				AND (stripe_session_id IS NULL OR stripe_session_id=$3)`, id, checkoutScope, object.ID)
+			err = p.recordExpiredCheckout(ctx, object, id)
 		case object.PaymentStatus == "paid" && object.PaymentIntent != "":
-			_, err = p.db.Exec(ctx, `UPDATE payments SET status='captured',stripe_session_id=$2,
-				stripe_intent_id=$3,stripe_checkout_url=NULL WHERE id=$1 AND idempotency_scope=$4
-				AND amount_minor=$5 AND currency=$6 AND status IN ('pending','captured')
-				AND (stripe_session_id IS NULL OR stripe_session_id=$2)
-				AND (stripe_intent_id IS NULL OR stripe_intent_id=$3)`,
-				id, object.ID, object.PaymentIntent, checkoutScope, object.AmountTotal, strings.ToUpper(object.Currency))
+			err = p.recordCapturedCheckout(ctx, object, id)
 		}
 	case "refund.created", "refund.updated", "refund.failed":
 		if id, parseErr := uuid.Parse(object.Metadata["refund_id"]); parseErr == nil && object.ID != "" {

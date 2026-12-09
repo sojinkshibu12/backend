@@ -21,6 +21,13 @@ type RefreshToken struct {
 	CreatedAt  time.Time  `json:"created_at"`
 }
 
+type RefreshTokenFamily struct {
+	ID        uuid.UUID  `json:"id"`
+	UserID    uuid.UUID  `json:"user_id"`
+	ExpiresAt time.Time  `json:"expires_at"`
+	RevokedAt *time.Time `json:"revoked_at"`
+}
+
 type User struct {
 	ID              uuid.UUID  `json:"id"`
 	Email           string     `json:"email"`
@@ -30,4 +37,5 @@ type User struct {
 	Status          string     `json:"status"`
 	CreatedAt       time.Time  `json:"created_at"`
 	UpdatedAt       time.Time  `json:"updated_at"`
+	Roles           []string   `json:"roles"`
 }

@@ -1,0 +1,5 @@
+package: identity
+generate:
+  chi-server: true
+  models: true
+output: openapi.gen.go

@@ -5,6 +5,7 @@ const state = { user: null, mode: "login", screen: "overview", accounts: [], sel
 let checkoutReturn = new URLSearchParams(window.location.search).get("checkout");
 const tabs = [...document.querySelectorAll("[data-screen]")];
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
+let sessionRefresh = null;
 
 function notice(id, message = "", error = false) {
   const node = byId(id);
@@ -16,10 +17,13 @@ async function api(path, options = {}) {
   const headers = { "X-Wallet-Request": "1" };
   const method = options.method || "GET";
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch(path, {
+  const request = () => fetch(path, {
     method, headers, credentials: "same-origin",
     body: options.body === undefined ? undefined : JSON.stringify(options.body)
   });
+  let response = await request();
+  const loginRequest = (path === "/api/session" && method !== "GET") || path === "/api/users";
+  if (response.status === 401 && !loginRequest && await refreshSession()) response = await request();
   const body = response.headers.get("content-type")?.includes("application/json") ? await response.json() : null;
   if (!response.ok) {
     if (response.status === 401 && state.user) {
@@ -28,6 +32,22 @@ async function api(path, options = {}) {
     throw Object.assign(new Error(body?.error || "The request could not be completed."), { status: response.status });
   }
   return body;
+}
+
+function refreshSession() {
+  if (sessionRefresh) return sessionRefresh;
+  const refresh = async () => {
+    const current = await fetch("/api/session", { credentials: "same-origin" });
+    if (current.ok) return true;
+    if (current.status !== 401) return false;
+    const response = await fetch("/api/session/refresh", {
+      method: "POST", headers: { "X-Wallet-Request": "1" }, credentials: "same-origin"
+    });
+    return response.ok;
+  };
+  sessionRefresh = (navigator.locks ? navigator.locks.request("ledgerline-session-refresh", refresh) : refresh())
+    .finally(() => { sessionRefresh = null; });
+  return sessionRefresh;
 }
 
 function button(text, onClick) {
@@ -157,7 +177,7 @@ async function showApp(user, screen = "overview") {
 
 async function openSession(user) {
   await showApp(user, checkoutReturn ? "payments" : "overview");
-  if (checkoutReturn === "complete") notice("app-status", "Back from Stripe. Refresh the payment history to check for confirmation.");
+  if (checkoutReturn === "complete") notice("app-status", "Back from Stripe. If the payment still shows Pending, select Check status.");
   if (checkoutReturn === "cancelled") notice("app-status", "Checkout was closed. You can resume any pending checkout.");
   if (checkoutReturn) {
     window.history.replaceState({}, "", "/");
@@ -228,10 +248,21 @@ async function loadPayments() {
   byId("payment-empty").hidden = payments.length > 0;
   for (const item of payments) {
     let action;
-    if (item.status === "pending" && item.checkout_url) {
+    if (item.status === "pending") {
       action = document.createElement("div");
       action.className = "table-actions";
-      action.append(button("Resume", () => goToCheckout(item.checkout_url)), button("Cancel", () => openAction("cancel", item)));
+      const check = button("Check status", run(async () => {
+        check.disabled = true;
+        try {
+          const result = await api("/api/payments/" + encodeURIComponent(item.id) + "/refresh", { method: "POST" });
+          await loadPayments();
+          notice("app-status", result.status === "pending" ? "Stripe has yet to confirm this payment." : "Payment status is " + result.status + ".");
+        } finally {
+          check.disabled = false;
+        }
+      }));
+      action.append(check);
+      if (item.checkout_url) action.append(button("Resume", () => goToCheckout(item.checkout_url)), button("Cancel", () => openAction("cancel", item)));
     }
     if (item.status === "captured" && (!item.refund_status || item.refund_status === "pending")) {
       action = button(item.refund_status ? "Check refund" : "Request refund", () => openAction("refund", item));

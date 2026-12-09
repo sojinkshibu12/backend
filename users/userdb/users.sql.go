@@ -14,7 +14,7 @@ import (
 const createUser = `-- name: CreateUser :one
 INSERT INTO users (email, password_hash)
 VALUES ($1, $2)
-RETURNING id, email, password_hash, email_verified_at, last_login_at, status, created_at, updated_at
+RETURNING id, email, password_hash, email_verified_at, last_login_at, status, created_at, updated_at, roles
 `
 
 type CreateUserParams struct {
@@ -34,6 +34,7 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Roles,
 	)
 	return i, err
 }
@@ -49,7 +50,7 @@ func (q *Queries) DeleteUser(ctx context.Context, id uuid.UUID) error {
 }
 
 const getUserByEmail = `-- name: GetUserByEmail :one
-SELECT id, email, password_hash, email_verified_at, last_login_at, status, created_at, updated_at
+SELECT id, email, password_hash, email_verified_at, last_login_at, status, created_at, updated_at, roles
 FROM users
 WHERE email = $1
 LIMIT 1
@@ -67,12 +68,13 @@ func (q *Queries) GetUserByEmail(ctx context.Context, email string) (User, error
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Roles,
 	)
 	return i, err
 }
 
 const getUserByID = `-- name: GetUserByID :one
-SELECT id, email, password_hash, email_verified_at, last_login_at, status, created_at, updated_at
+SELECT id, email, password_hash, email_verified_at, last_login_at, status, created_at, updated_at, roles
 FROM users
 WHERE id = $1
 LIMIT 1
@@ -90,12 +92,13 @@ func (q *Queries) GetUserByID(ctx context.Context, id uuid.UUID) (User, error) {
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Roles,
 	)
 	return i, err
 }
 
 const listUsers = `-- name: ListUsers :many
-SELECT id, email, password_hash, email_verified_at, last_login_at, status, created_at, updated_at
+SELECT id, email, password_hash, email_verified_at, last_login_at, status, created_at, updated_at, roles
 FROM users
 ORDER BY created_at DESC
 LIMIT $1 OFFSET $2
@@ -124,6 +127,7 @@ func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]User, e
 			&i.Status,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Roles,
 		); err != nil {
 			return nil, err
 		}

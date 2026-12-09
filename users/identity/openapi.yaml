@@ -1,0 +1,130 @@
+openapi: 3.0.3
+info:
+  title: Ledgerline Identity API
+  version: 1.0.0
+  description: >-
+    Registration and login require X-Wallet-Request: 1. Send the same header
+    when refreshing or logging out by browser cookie. API clients can request
+    token transport at login, then send refresh_token as JSON to rotate
+    or revoke the session. Access tokens use Ed25519 (EdDSA) and include kid.
+paths:
+  /healthz:
+    get:
+      operationId: Health
+      responses:
+        '200': { description: Process is alive }
+  /readyz:
+    get:
+      operationId: Ready
+      responses:
+        '200': { description: Users database is reachable }
+        '503': { description: Service is not ready }
+  /.well-known/jwks.json:
+    get:
+      operationId: JWKS
+      responses:
+        '200': { description: Public Ed25519 signing keys in JWK format }
+  /api/users:
+    post:
+      operationId: Register
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Registration' }
+      responses:
+        '201': { description: User registered }
+        '400': { description: Invalid registration }
+        '409': { description: Email already registered }
+  /api/session:
+    post:
+      operationId: Login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Credentials' }
+      responses:
+        '200':
+          description: Authenticated session
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '401': { description: Invalid credentials }
+        '429': { description: Retry after the delay in the Retry-After header }
+    get:
+      operationId: Profile
+      security: [{ bearer: [] }, { accessCookie: [] }]
+      responses:
+        '200': { description: Active user profile }
+        '401': { description: Authentication required }
+    delete:
+      operationId: Logout
+      description: Revokes the family associated with the refresh cookie or supplied refresh token.
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RefreshRequest' }
+      responses:
+        '204': { description: Session ended }
+  /api/session/refresh:
+    post:
+      operationId: Refresh
+      description: Rotates a refresh token by cookie or request body. Reusing a rotated token revokes its family.
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RefreshRequest' }
+      responses:
+        '200':
+          description: Rotated session
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '401': { description: Refresh token is invalid, expired, revoked, or reused }
+  /api/admin/session:
+    get:
+      operationId: AdminProfile
+      security: [{ bearer: [] }, { accessCookie: [] }]
+      responses:
+        '200': { description: Administrator profile }
+        '401': { description: Authentication required }
+        '403': { description: Administrator role required }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+    accessCookie: { type: apiKey, in: cookie, name: wallet_session }
+  schemas:
+    Registration:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, maxLength: 320 }
+        password: { type: string, minLength: 12, maxLength: 256 }
+        currency: { type: string, pattern: '^[A-Z]{3}$', default: INR }
+    Credentials:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, maxLength: 320 }
+        password: { type: string, maxLength: 256 }
+        transport:
+          type: string
+          enum: [cookie, token]
+          default: cookie
+    RefreshRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token: { type: string }
+    Session:
+      type: object
+      required: [id, email, roles, expires_in]
+      properties:
+        id: { type: string }
+        email: { type: string }
+        roles: { type: array, items: { type: string } }
+        expires_in: { type: integer }
+        access_token: { type: string }
+        refresh_token: { type: string }
+        token_type: { type: string }

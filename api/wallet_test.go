@@ -17,23 +17,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func TestWalletSessionExpiry(t *testing.T) {
-	session := sessions{key: []byte("a test signing key with thirty-two bytes")}
-	user := uuid.New()
-	now := time.Now().Truncate(time.Second)
-	jwt := session.issue(user, now)
-	if id := session.verify(jwt, now.Add(time.Minute)); id != user {
-		t.Fatalf("valid token resolved to %v", id)
-	}
-	if id := session.verify(jwt, now.Add(sessionDuration)); id != uuid.Nil {
-		t.Fatal("accepted an expired token")
-	}
-	wrongKey := sessions{key: []byte("a different test signing key with enough bytes")}
-	if id := wrongKey.verify(jwt, now); id != uuid.Nil {
-		t.Fatal("accepted a token signed with the wrong key")
-	}
-}
-
 func TestConversionRoundsMinorUnits(t *testing.T) {
 	minor, ok := convertMinor(25, "0.5")
 	if !ok || minor != 13 {
@@ -65,6 +48,8 @@ func TestStripeCheckoutAndRefundWithDatabase(t *testing.T) {
 	refund := "re_" + requestID.String()
 	remoteCalls := 0
 	checkoutCalls := 0
+	statusChecks := 0
+	var paymentID uuid.UUID
 	p.client = &http.Client{Transport: stripeTestTransport(func(r *http.Request) (*http.Response, error) {
 		remoteCalls++
 		if err := r.ParseForm(); err != nil {
@@ -87,6 +72,18 @@ func TestStripeCheckoutAndRefundWithDatabase(t *testing.T) {
 				return nil, fmt.Errorf("invalid refund request")
 			}
 			body = fmt.Sprintf(`{"id":%q,"amount":1200,"currency":"usd","payment_intent":%q,"status":"succeeded"}`, refund, intent)
+		case "/v1/checkout/sessions/" + session:
+			if r.Method != http.MethodGet {
+				return nil, fmt.Errorf("status checks must retrieve the existing checkout")
+			}
+			statusChecks++
+			amount, state := 1200, "paid"
+			if statusChecks == 1 {
+				state = "unpaid"
+			} else if statusChecks == 2 {
+				amount = 999
+			}
+			body = fmt.Sprintf(`{"id":%q,"status":"complete","payment_status":%q,"payment_intent":%q,"amount_total":%d,"currency":"usd","metadata":{"payment_id":%q}}`, session, state, intent, amount, paymentID)
 		case "/v1/checkout/sessions/" + session + "_cancel/expire":
 			body = fmt.Sprintf(`{"id":%q,"status":"expired"}`, session+"_cancel")
 		default:
@@ -102,9 +99,33 @@ func TestStripeCheckoutAndRefundWithDatabase(t *testing.T) {
 	if res.Code != 201 {
 		t.Fatalf("checkout returned %d: %s", res.Code, res.Body)
 	}
-	var paymentID uuid.UUID
 	if err := pool.QueryRow(ctx, "SELECT id FROM payments WHERE customer_id=$1", owner).Scan(&paymentID); err != nil {
 		t.Fatal(err)
+	}
+	refresh := httptest.NewRequest(http.MethodPost, "/api/payments/"+paymentID.String()+"/refresh", nil)
+	refresh.SetPathValue("id", paymentID.String())
+	res = httptest.NewRecorder()
+	p.refreshCheckout(res, refresh, uuid.New())
+	if res.Code != http.StatusNotFound || statusChecks != 0 {
+		t.Fatalf("unrelated user status check returned %d and called Stripe %d times", res.Code, statusChecks)
+	}
+	for _, expected := range []struct {
+		code int
+		body string
+	}{
+		{http.StatusOK, "pending"},
+		{http.StatusBadGateway, "did not match"},
+		{http.StatusOK, "captured"},
+		{http.StatusOK, "captured"},
+	} {
+		res = httptest.NewRecorder()
+		p.refreshCheckout(res, refresh, owner)
+		if res.Code != expected.code || !strings.Contains(res.Body.String(), expected.body) {
+			t.Fatalf("status check returned %d: %s", res.Code, res.Body)
+		}
+	}
+	if statusChecks != 3 {
+		t.Fatalf("expected three Stripe reads with a locally cached terminal state, got %d", statusChecks)
 	}
 	payload := fmt.Sprintf(`{"type":"checkout.session.completed","livemode":false,"data":{"object":{"id":%q,"payment_status":"paid","payment_intent":%q,"amount_total":1200,"currency":"usd","metadata":{"payment_id":%q}}}}`, session, intent, paymentID)
 	event := httptest.NewRequest(http.MethodPost, "/api/webhooks/stripe", strings.NewReader(payload))
@@ -131,8 +152,8 @@ func TestStripeCheckoutAndRefundWithDatabase(t *testing.T) {
 			t.Fatalf("refund returned %d: %s", res.Code, res.Body)
 		}
 	}
-	if remoteCalls != 2 {
-		t.Fatalf("expected one checkout and one refund request, sent %d", remoteCalls)
+	if remoteCalls != 5 {
+		t.Fatalf("expected five gateway requests, sent %d", remoteCalls)
 	}
 
 	cancelOwner := uuid.New()
@@ -155,7 +176,7 @@ func TestStripeCheckoutAndRefundWithDatabase(t *testing.T) {
 			t.Fatalf("cancel returned %d: %s", res.Code, res.Body)
 		}
 	}
-	if remoteCalls != 4 {
+	if remoteCalls != 7 {
 		t.Fatalf("expected one extra checkout and one cancel, sent %d total requests", remoteCalls)
 	}
 }

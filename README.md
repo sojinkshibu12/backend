@@ -25,7 +25,7 @@ flowchart LR
 | Module | Responsibility | Where to start |
 | --- | --- | --- |
 | `api/` | Serves the dashboard, verifies JWTs, integrates Stripe and FX quotes, and runs Kafka workers. Also contains two database smoke commands. | [api/main.go](api/main.go), [frontend](api/web) |
-| `users/` | Stores users and password hashes. Its schema also defines refresh tokens for future authentication work. | [users migrations](users/db/migrations), [users queries](users/db/queries/users.sql) |
+| `users/` | Implements identity, password hashing, Ed25519 access tokens, roles, and refresh rotation. Runs as a standalone service or inside the wallet API. | [identity main](users/cmd/identity/main.go), [OpenAPI](users/identity/openapi.yaml), [users migrations](users/db/migrations) |
 | `account/` | Implements wallet creation, ownership checks, transaction posting, balance queries, reconciliation, and Kafka publishing. | [HTTP handlers](account/handler/http.go), [transaction service](account/transaction/service.go) |
 | `payments/` | Defines tables and queries for payments, payment events, refunds, idempotency, and a separate outbox. | [payments migrations](payments/db/migrations), [payments smoke command](api/cmd/checkpayments/main.go) |
 
@@ -65,7 +65,8 @@ go run ./api
 | --- | --- |
 | `HTTP_ADDR` | `127.0.0.1:8020` |
 | `APP_ORIGIN` | `http://localhost:8020` by default. If `HTTP_ADDR` uses a different port, the default origin follows it. Use your HTTPS origin when running behind a TLS proxy. |
-| `JWT_SECRET` | At least 32 random bytes for a persistent signing secret. Local HTTP uses a fresh in-memory key when unset. |
+| `IDENTITY_SIGNING_SEED` | Base64-encoded 32-byte Ed25519 seed. HTTPS requires a configured seed. Local HTTP generates a fresh key when unset. |
+| `IDENTITY_ISSUER` and `IDENTITY_AUDIENCE` | JWT claims for service verification. Default to `ledgerline-identity` and `wallet`. |
 | `ENABLE_DEMO_LEDGER` | Set to `true` on local HTTP to show the demo funds action and enable simulated deposits and withdrawals. |
 | `WALLET_FX_RATES` | JSON object mapping ordered currency pairs to decimal strings. Configured pairs support wallet conversion at the entered rates. |
 | `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` | Enable Stripe payments and signed webhook processing. Use test credentials for local development. |
@@ -94,14 +95,18 @@ go run ./api
 
 ## HTTP API
 
-The base URL is `http://localhost:8020`. Login returns a signed, 15-minute JWT in an HttpOnly, SameSite=Strict cookie. The cookie includes Secure when `APP_ORIGIN` uses HTTPS. HTTP clients can send the JWT as a bearer token. Send `X-Wallet-Request: 1` for registration, login, and cookie-authenticated writes. Use `Content-Type: application/json` for JSON bodies. The API checks that the identity belongs to an active user on each protected request.
+The base URL is `http://localhost:8020`. Browser login sets an Ed25519-signed, 15-minute JWT and a rotating refresh token in HttpOnly, SameSite=Strict cookies. The cookies include Secure when `APP_ORIGIN` uses HTTPS. API clients can send `"transport":"token"` at login to receive both tokens as JSON and then send the access token with `Authorization: Bearer <token>`. Send `X-Wallet-Request: 1` for registration, login, and cookie-authenticated writes. Use `Content-Type: application/json` for JSON bodies. The wallet checks that the identity belongs to an active user on each protected request.
 
 | Method and path | Request and result |
 | --- | --- |
 | `GET /healthz` | Returns `200` and `{"status":"ok"}`. |
+| `GET /readyz` | Reports whether the identity database is reachable and the identity migration is installed. |
+| `GET /.well-known/jwks.json` | Publishes the public Ed25519 signing key and its key ID. |
 | `POST /api/users` | Takes `email`, `password` (12–256 bytes), and optional `currency` (defaults to `INR`). Creates a user and a zero-balance `Main wallet`. Returns `201` with `id`, `email`, and `currency`. |
-| `POST /api/session` | Takes `email` and `password`. Sets the session cookie. |
-| `GET /api/session` and `DELETE /api/session` | Get the signed-in user's profile or clear the session cookie. |
+| `POST /api/session` | Takes `email` and `password`. Sets browser cookies by default. API clients can choose token transport. |
+| `POST /api/session/refresh` | Rotates the refresh cookie or the JSON `refresh_token`. Reusing a rotated token revokes its whole family. |
+| `GET /api/session` and `DELETE /api/session` | Read the current profile or revoke the refresh family and clear browser cookies. |
+| `GET /api/admin/session` | Demonstrates the role middleware. Requires a token with the `admin` role and an active user who still has that role. |
 | `POST /api/accounts` | Takes `name`, `currency`, and optional `account_type` (defaults to `customer`). Creates a wallet for the caller and returns `201`. An owner can have one account per currency. |
 | `GET /api/accounts` | Lists the caller's accounts. Use the returned `id` as the account UUID in requests. |
 | `GET /api/accounts/{id}` | Gets an account owned by the caller. |
@@ -116,6 +121,7 @@ The base URL is `http://localhost:8020`. Login returns a signed, 15-minute JWT i
 | `POST /api/payments` | Takes a UUID `request_id`, `amount_minor`, and `currency`. Starts a Stripe Checkout session and returns its URL. |
 | `POST /api/payments/{id}/refund` | Requests a full refund on a captured payment owned by the caller. |
 | `POST /api/payments/{id}/cancel` | Expires an open Stripe Checkout session owned by the caller. |
+| `POST /api/payments/{id}/refresh` | Retrieves the status of a pending Checkout session owned by the caller and updates the local payment from Stripe's response. |
 | `POST /api/webhooks/stripe` | Processes signed Stripe events for Checkout and refunds. |
 | `GET /api/fx/quote` | Accepts `base`, `quote`, and `amount_minor`. Returns the rate, converted amount, and whether it can be executed. |
 | `POST /api/fx/convert` | Accepts a UUID `request_id`, `from_account_id`, `to_account_id`, `base`, `quote`, `amount_minor`, and `converted_minor`. Posts an exchange between the caller's wallets at a configured rate. |
@@ -174,11 +180,11 @@ Alice should have `7500` (₹75.00), and Bob should have `2000` (₹20.00). Alic
 
 1. Apply the payments migrations and get a Stripe test-mode secret key. Keep it in the server environment as `STRIPE_SECRET_KEY`.
 2. In a separate terminal, run `stripe listen --events checkout.session.completed,checkout.session.async_payment_succeeded,checkout.session.expired,refund.created,refund.updated,refund.failed --forward-to http://localhost:8020/api/webhooks/stripe`. Set its signing secret in the server terminal as `STRIPE_WEBHOOK_SECRET`, then start the API.
-3. Sign in, open **Payments**, and enter a test amount. Complete Stripe Checkout with a [Stripe test card](https://docs.stripe.com/testing). Back in the portal, refresh until the signed webhook updates the payment to **Captured**.
+3. Sign in, open **Payments**, and enter a test amount. Complete Stripe Checkout with a [Stripe test card](https://docs.stripe.com/testing). Back in the portal, choose **Check status** if the payment still shows **Pending**. Ledgerline checks the existing checkout directly with Stripe.
 4. Request a full refund from the captured payment and refresh the list to check its status.
 5. For cancellation, return from a second checkout before paying and choose **Cancel** beside the pending payment. [Stripe Checkout cancellation](https://docs.stripe.com/api/checkout/sessions/expire)
 
-Stripe Checkout payments stay separate from wallet balances. The checkout return URL only opens the payments screen. The payment record changes to captured after the API receives a signed Stripe event with the matching payment, amount, and currency. Local payments require test credentials. Live credentials require an HTTPS app origin. [Stripe Checkout](https://docs.stripe.com/api/checkout/sessions/create) · [Webhooks](https://docs.stripe.com/webhooks/signature) · [Refunds](https://docs.stripe.com/api/refunds/create)
+Stripe Checkout payments stay separate from wallet balances. The checkout return URL opens the payments screen. A verified webhook or a direct Stripe status check can mark the payment captured when the checkout ID, amount, and currency match. Local payments require test credentials. Live credentials require an HTTPS app origin. [Stripe Checkout](https://docs.stripe.com/api/checkout/sessions/create) · [Webhooks](https://docs.stripe.com/webhooks/signature) · [Refunds](https://docs.stripe.com/api/refunds/create)
 
 ### Test an exchange
 
@@ -229,6 +235,39 @@ On delivery errors, the worker records the error and schedules a retry with expo
 
 ## Development and verification
 
+### Run the identity service separately
+
+Apply the users migration and run the Chi server on port 8021.
+
+```powershell
+make migrate-users-up
+go run ./users/cmd/identity
+```
+
+The standalone service uses `USERS_DATABASE_URL`, `IDENTITY_HTTP_ADDR` (default `127.0.0.1:8021`), `IDENTITY_SECURE_COOKIES`, `IDENTITY_SIGNING_SEED`, `IDENTITY_ISSUER`, `IDENTITY_AUDIENCE`, and `LOG_LEVEL`. For HTTPS, terminate TLS at your proxy and set `IDENTITY_SECURE_COOKIES=true`. Its registration endpoint creates the identity. Registration through the wallet API also provisions the default wallet.
+
+Keep the signing seed in the issuer's environment. Verifying services fetch the issuer's JWKS and validate the signature, key ID, issuer, audience, and token expiry. Local instances without a configured seed issue tokens under different keys, and restarting an instance invalidates its old access tokens. Refresh families persist in PostgreSQL. Login delays are tracked per account and connection IP in each service process.
+
+The [OpenAPI spec](users/identity/openapi.yaml) generates the Chi server interface. To regenerate it and run the identity tests from the repository root, use:
+
+```powershell
+go generate ./users/identity
+go test ./users/...
+go test -tags integration ./users/identity
+```
+
+The integration test starts an isolated PostgreSQL container and applies all users migrations. For an existing test database, apply the migrations and set `IDENTITY_TEST_DATABASE_URL` before running the same test.
+
+If Testcontainers cannot detect Docker Desktop on Windows or its cleanup container exits at startup, set the Docker pipe and the Linux socket used inside containers before rerunning the test. [Testcontainers configuration](https://golang.testcontainers.org/features/configuration/)
+
+```powershell
+$env:DOCKER_HOST = 'npipe:////./pipe/docker_engine'
+$env:TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE = '/var/run/docker.sock'
+go test -tags integration ./users/identity
+```
+
+### Workspace commands
+
 | Command | Purpose |
 | --- | --- |
 | `make migrate-versions` | Shows the current Goose version for each database. |
@@ -258,7 +297,7 @@ The integration tests write sample rows to the configured database. They check w
 
 ## Current limits
 
-- Passwords use salted PBKDF2-SHA256. Successful logins upgrade old SHA-256 password hashes. Sessions have a 15-minute lifetime and require signing in again after expiry.
+- Passwords use Argon2id PHC hashes with 32 MiB of memory, two iterations, and one lane. Successful logins upgrade legacy SHA-256 and PBKDF2 hashes. A refresh family expires 30 days after login. An issued access JWT normally remains valid for up to 15 minutes after logout or family revocation.
 - Wallet entries post immediately. Pending-balance authorizations and bank payouts are future work.
 - Stripe refunds are full refunds. A transfer reversal is a separate ledger credit and debit initiated by the original recipient. The recipient needs enough funds at the time of reversal.
 
