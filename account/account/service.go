@@ -145,6 +145,15 @@ func (s *Service) GetByID(ctx context.Context, id, userID uuid.UUID) (accountdb.
 	return account, nil
 }
 
+// GetOwnedByID allows lookup by an owner without disclosing other users' accounts.
+func (s *Service) GetOwnedByID(ctx context.Context, id, owner uuid.UUID) (accountdb.Account, error) {
+	account, err := s.q.GetOwnedAccountByID(ctx, accountdb.GetOwnedAccountByIDParams{ID: id, OwnerID: &owner})
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return account, err
+}
+
 // AnyByID is for internal service use (no ownership check).
 func (s *Service) AnyByID(ctx context.Context, id uuid.UUID) (accountdb.Account, error) {
 	account, err := s.q.GetAccountByID(ctx, id)

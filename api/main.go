@@ -148,7 +148,7 @@ func run(logger *slog.Logger) int {
 		mux.Handle("GET "+path, frontend)
 	}
 
-	closePayments, err := configurePayments(ctx, mux, auth, origin)
+	closePayments, err := configurePayments(ctx, mux, auth, origin, accounts, transactions, logger)
 	if err != nil {
 		logger.Error("payments configuration failed", "error", err)
 		return 1

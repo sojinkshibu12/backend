@@ -3,6 +3,9 @@
 const byId = id => document.getElementById(id);
 const state = { user: null, mode: "login", screen: "overview", accounts: [], selected: "", quote: null, quoteVersion: 0, action: null, walletLoad: 0 };
 let checkoutReturn = new URLSearchParams(window.location.search).get("checkout");
+const returnedPayment = new URLSearchParams(window.location.search).get("payment");
+const fundingCurrencies = ["INR", "USD", "EUR", "GBP"];
+let paymentCursor = "";
 const tabs = [...document.querySelectorAll("[data-screen]")];
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 let sessionRefresh = null;
@@ -24,12 +27,12 @@ async function api(path, options = {}) {
   let response = await request();
   const loginRequest = (path === "/api/session" && method !== "GET") || path === "/api/users";
   if (response.status === 401 && !loginRequest && await refreshSession()) response = await request();
-  const body = response.headers.get("content-type")?.includes("application/json") ? await response.json() : null;
+  const body = response.headers.get("content-type")?.includes("json") ? await response.json() : null;
   if (!response.ok) {
     if (response.status === 401 && state.user) {
       showGate("Your session expired. Sign in to continue.");
     }
-    throw Object.assign(new Error(body?.error || "The request could not be completed."), { status: response.status });
+    throw Object.assign(new Error(body?.detail || body?.error || "The request could not be completed."), { status: response.status });
   }
   return body;
 }
@@ -140,6 +143,9 @@ function showGate(message = "") {
     clearRequest(byId(id));
   }
   for (const id of ["wallet-select", "activity-rows", "payment-rows"]) byId(id).replaceChildren();
+  byId("payment-wallet").replaceChildren();
+  byId("payment-wallet-balance").textContent = "";
+  paymentCursor = "";
   byId("quote-result").hidden = true;
   chooseMode("login");
   notice("app-status");
@@ -177,12 +183,16 @@ async function showApp(user, screen = "overview") {
 
 async function openSession(user) {
   await showApp(user, checkoutReturn ? "payments" : "overview");
-  if (checkoutReturn === "complete") notice("app-status", "Back from Stripe. If the payment still shows Pending, select Check status.");
-  if (checkoutReturn === "cancelled") notice("app-status", "Checkout was closed. You can resume any pending checkout.");
-  if (checkoutReturn) {
+  const result = checkoutReturn;
+  if (result) {
     window.history.replaceState({}, "", "/");
     checkoutReturn = null;
   }
+  if (result === "complete") {
+    if (returnedPayment) await run(() => checkPayment(returnedPayment))();
+    else notice("app-status", "Back from Stripe. If the payment still shows Pending, select Check status.");
+  }
+  if (result === "cancelled") notice("app-status", "Checkout was closed. You can resume any pending checkout.");
 }
 
 async function showScreen(screen) {
@@ -195,7 +205,10 @@ async function showScreen(screen) {
     else tab.removeAttribute("aria-current");
   }
   if (screen === "overview") await loadAccounts();
-  if (screen === "payments") await loadPayments();
+  if (screen === "payments") {
+    await loadAccounts(false);
+    await loadPayments();
+  }
   if (screen === "exchange") await loadAccounts(false);
 }
 
@@ -238,25 +251,60 @@ async function loadWallet() {
   }
 }
 
-async function loadPayments() {
+async function readFundingBalance() {
+  const select = byId("payment-wallet");
+  const output = byId("payment-wallet-balance");
+  const account = state.accounts.find(item => item.id === select.value);
+  output.textContent = "";
+  if (!account || !state.user) return;
+  const user = state.user.id;
+  const balance = await api("/api/accounts/" + encodeURIComponent(account.id) + "/balance");
+  if (state.user?.id === user && select.value === account.id) {
+    output.textContent = "Available balance: " + money(balance.available_balance, account.currency);
+  }
+}
+
+async function checkPayment(id) {
+  const result = await api("/api/payments/" + encodeURIComponent(id) + "/refresh", { method: "POST" });
+  await loadPayments("", result.account_id);
+  const status = result.wallet_credited ? "Funds added. Your wallet balance has been updated."
+    : result.status === "pending" ? "Stripe has yet to confirm this payment."
+    : result.account_id && result.status === "captured" ? "Payment confirmed. Your wallet credit is processing."
+    : "Payment status is " + result.status + ".";
+  notice("app-status", status);
+}
+
+async function loadPayments(cursor = "", preferredWallet = null) {
   const user = state.user;
-  const { enabled, payments } = await api("/api/payments");
+  const query = new URLSearchParams({ limit: "20" });
+  if (cursor) query.set("cursor", cursor);
+  const { enabled, wallet_enabled, payments, next_cursor } = await api("/api/payments?" + query);
   if (!state.user || user?.id !== state.user.id) return;
-  byId("payment-form").querySelector('button[type="submit"]').disabled = !enabled;
-  if (!enabled) notice("payment-notice", "Stripe is not configured for this server.");
-  byId("payment-rows").replaceChildren();
-  byId("payment-empty").hidden = payments.length > 0;
+  if (!cursor) {
+    const select = byId("payment-wallet");
+    const available = state.accounts.filter(account =>
+      account.account_type === "customer" && account.status === "active" && fundingCurrencies.includes(account.currency));
+    const selected = preferredWallet || select.value || state.selected;
+    select.replaceChildren(...available.map(account => new Option(account.name + " · " + account.currency, account.id)));
+    if (available.some(account => account.id === selected)) select.value = selected;
+    byId("payment-form").querySelector('button[type="submit"]').disabled = !wallet_enabled || !available.length;
+    notice("payment-notice", !enabled ? "Stripe is not configured for this server."
+      : !wallet_enabled ? "Wallet top-ups are available with Stripe test keys."
+      : !available.length ? "Open an active INR, USD, EUR, or GBP wallet first." : "");
+    byId("payment-rows").replaceChildren();
+    byId("payment-empty").hidden = payments.length > 0;
+  }
+  paymentCursor = next_cursor || "";
+  byId("more-payments").hidden = !paymentCursor;
   for (const item of payments) {
     let action;
-    if (item.status === "pending") {
+    if (item.status === "pending" || (item.status === "captured" && item.account_id && !item.wallet_credited)) {
       action = document.createElement("div");
       action.className = "table-actions";
       const check = button("Check status", run(async () => {
         check.disabled = true;
         try {
-          const result = await api("/api/payments/" + encodeURIComponent(item.id) + "/refresh", { method: "POST" });
-          await loadPayments();
-          notice("app-status", result.status === "pending" ? "Stripe has yet to confirm this payment." : "Payment status is " + result.status + ".");
+          await checkPayment(item.id);
         } finally {
           check.disabled = false;
         }
@@ -264,13 +312,21 @@ async function loadPayments() {
       action.append(check);
       if (item.checkout_url) action.append(button("Resume", () => goToCheckout(item.checkout_url)), button("Cancel", () => openAction("cancel", item)));
     }
-    if (item.status === "captured" && (!item.refund_status || item.refund_status === "pending")) {
-      action = button(item.refund_status ? "Check refund" : "Request refund", () => openAction("refund", item));
+    if (item.status === "captured" && (!item.account_id || (wallet_enabled && item.wallet_credited)) &&
+        (!item.refund_status || item.refund_status === "pending") && item.refund_issue !== "needs_review") {
+      const label = item.refund_issue === "needs_funds" ? "Retry refund" : item.refund_status ? "Check refund" : "Request refund";
+      action = button(label, () => openAction("refund", item));
     }
     const status = item.refund_status === "succeeded" ? "refunded"
-      : item.refund_status ? "refund " + item.refund_status : item.status;
-    row("payment-rows", ["Card payment", dateFormat.format(new Date(item.created_at)), money(item.amount_minor, item.currency)], status, action);
+      : item.refund_issue === "needs_funds" ? "refund needs funds"
+      : item.refund_issue === "needs_review" ? "refund needs review"
+      : item.refund_status ? "refund " + item.refund_status
+      : item.account_id && item.status === "captured" ? (item.wallet_credited ? "wallet credited" : "credit processing") : item.status;
+    const wallet = state.accounts.find(account => account.id === item.account_id);
+    const description = item.account_id ? "Top-up · " + (wallet?.name || item.currency) : "Card payment";
+    row("payment-rows", [description, dateFormat.format(new Date(item.created_at)), money(item.amount_minor, item.currency)], status, action);
   }
+  if (!cursor) await readFundingBalance();
 }
 
 function goToCheckout(rawURL) {
@@ -290,7 +346,8 @@ function openAction(type, item) {
     transfer: ["Send money", "Send funds from your " + (wallet?.currency || "") + " wallet to another wallet in the same currency.", "Send transfer", ["recipient", "amount"]],
     demo: ["Add demo funds", "Credit development funds to the selected wallet.", "Add demo funds", ["amount"]],
     reverse: ["Return transfer", "This posts a compensating debit and returns " + (item ? money(item.amount_minor, item.currency) : "") + " to the original sender.", "Return transfer", []],
-    refund: ["Request full refund", "Stripe will return " + (item ? money(item.amount_minor, item.currency) : "") + " to the original payment method.", "Confirm refund", []],
+    refund: ["Request full refund", item?.account_id ? "Ledgerline sets aside the top-up amount from your wallet before Stripe refunds the original card." :
+      "Stripe will return " + (item ? money(item.amount_minor, item.currency) : "the payment") + " to the original payment method.", "Confirm refund", []],
     cancel: ["Cancel checkout", "End this open Stripe Checkout session.", "Cancel checkout", []]
   };
   const [title, detail, submit, fields] = settings[type];
@@ -388,8 +445,18 @@ byId("action-form").addEventListener("submit", busy(byId("action-form"), "dialog
   await run(() => type === "refund" || type === "cancel" ? loadPayments() : loadAccounts())();
 }));
 byId("refresh-payments").addEventListener("click", run(() => loadPayments()));
+byId("more-payments").addEventListener("click", run(async () => {
+  const more = byId("more-payments");
+  if (!paymentCursor || more.disabled) return;
+  more.disabled = true;
+  try { await loadPayments(paymentCursor); }
+  finally { more.disabled = false; }
+}));
+byId("payment-wallet").addEventListener("change", run(readFundingBalance));
 byId("payment-form").addEventListener("submit", busy(byId("payment-form"), "payment-notice", async fields => {
-  const body = { amount_minor: minorUnits(fields.amount), currency: fields.currency };
+  const wallet = state.accounts.find(account => account.id === fields.account_id);
+  if (!wallet) throw new Error("Choose the wallet to fund.");
+  const body = { amount_minor: minorUnits(fields.amount), currency: wallet.currency, account_id: wallet.id };
   const result = await api("/api/payments", { method: "POST", body: { ...body, request_id: requestID(byId("payment-form"), body) } });
   goToCheckout(result.checkout_url);
 }));

@@ -144,6 +144,33 @@ func (q *Queries) GetAccountByOwnerAndCurrency(ctx context.Context, arg GetAccou
 	return i, err
 }
 
+const getOwnedAccountByID = `-- name: GetOwnedAccountByID :one
+SELECT id, owner_id, account_number, name, currency, account_type, status, created_at, updated_at, allow_negative FROM accounts WHERE id=$1 AND owner_id=$2
+`
+
+type GetOwnedAccountByIDParams struct {
+	ID      uuid.UUID  `json:"id"`
+	OwnerID *uuid.UUID `json:"owner_id"`
+}
+
+func (q *Queries) GetOwnedAccountByID(ctx context.Context, arg GetOwnedAccountByIDParams) (Account, error) {
+	row := q.db.QueryRow(ctx, getOwnedAccountByID, arg.ID, arg.OwnerID)
+	var i Account
+	err := row.Scan(
+		&i.ID,
+		&i.OwnerID,
+		&i.AccountNumber,
+		&i.Name,
+		&i.Currency,
+		&i.AccountType,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.AllowNegative,
+	)
+	return i, err
+}
+
 const getPlatformAccount = `-- name: GetPlatformAccount :one
 SELECT id, owner_id, account_number, name, currency, account_type, status, created_at, updated_at, allow_negative
 FROM accounts

@@ -15,12 +15,47 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/sojinkshibu/go-backend/payments/walletfunding"
 )
 
 func TestConversionRoundsMinorUnits(t *testing.T) {
 	minor, ok := convertMinor(25, "0.5")
 	if !ok || minor != 13 {
 		t.Fatalf("conversion got %d, %t; want 13, true", minor, ok)
+	}
+}
+
+func TestReadCheckoutJSON(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		contentType string
+		status      int
+	}{
+		{"valid", `{"amount_minor":250,"currency":"usd"}`, "application/json", http.StatusOK},
+		{"malformed", `{"amount_minor":}`, "application/json", http.StatusBadRequest},
+		{"unknown field", `{"user_id":"other"}`, "application/json", http.StatusBadRequest},
+		{"trailing object", `{} {}`, "application/json", http.StatusBadRequest},
+		{"oversized", strings.Repeat(" ", 8193) + `{}`, "application/json", http.StatusRequestEntityTooLarge},
+		{"unsupported content type", `{}`, "text/plain", http.StatusUnsupportedMediaType},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/api/payments", strings.NewReader(tt.body))
+			request.Header.Set("Content-Type", tt.contentType)
+			request.Header.Set("X-Wallet-Request", "1")
+			response := httptest.NewRecorder()
+			var payload checkoutRequest
+			if ok := readCheckoutJSON(response, request, &payload); ok != (tt.status == http.StatusOK) {
+				t.Fatalf("decode result = %t, status = %d", ok, response.Code)
+			}
+			if response.Code != tt.status {
+				t.Fatalf("HTTP status = %d, want %d", response.Code, tt.status)
+			}
+			if tt.status != http.StatusOK && response.Header().Get("Content-Type") != "application/problem+json" {
+				t.Fatalf("expected an RFC 7807 response, got %s", response.Header().Get("Content-Type"))
+			}
+		})
 	}
 }
 
@@ -41,7 +76,7 @@ func TestStripeCheckoutAndRefundWithDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	p := stripePayments{db: pool, key: "sk_test_placeholder", secret: "whsec_placeholder", origin: "http://localhost:8080"}
+	p := stripePayments{db: pool, key: "sk_test_placeholder", secret: "whsec_placeholder", origin: "http://localhost:8020", funding: walletfunding.New(pool, nil)}
 	owner, requestID := uuid.New(), uuid.New()
 	intent := "pi_" + requestID.String()
 	session := "cs_" + requestID.String()
@@ -94,6 +129,7 @@ func TestStripeCheckoutAndRefundWithDatabase(t *testing.T) {
 
 	checkout := httptest.NewRequest(http.MethodPost, "/api/payments", strings.NewReader(fmt.Sprintf(`{"request_id":%q,"currency":"USD","amount_minor":1200}`, requestID)))
 	checkout.Header.Set("X-Wallet-Request", "1")
+	checkout.Header.Set("Content-Type", "application/json")
 	res := httptest.NewRecorder()
 	p.checkout(res, checkout, owner)
 	if res.Code != 201 {
@@ -159,6 +195,7 @@ func TestStripeCheckoutAndRefundWithDatabase(t *testing.T) {
 	cancelOwner := uuid.New()
 	checkout = httptest.NewRequest(http.MethodPost, "/api/payments", strings.NewReader(fmt.Sprintf(`{"request_id":%q,"currency":"USD","amount_minor":1200}`, uuid.New())))
 	checkout.Header.Set("X-Wallet-Request", "1")
+	checkout.Header.Set("Content-Type", "application/json")
 	res = httptest.NewRecorder()
 	p.checkout(res, checkout, cancelOwner)
 	if res.Code != 201 {

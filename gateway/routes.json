@@ -1,7 +1,8 @@
 {
   "listen": "127.0.0.1:8022",
   "upstreams": {
-    "identity": "http://127.0.0.1:8021"
+    "identity": "http://127.0.0.1:8021",
+    "payments": "http://127.0.0.1:8023"
   },
   "jwks": {
     "url": "http://127.0.0.1:8021/.well-known/jwks.json",
@@ -27,6 +28,11 @@
     {"method": "DELETE", "path": "/api/session", "upstream": "identity", "auth": "public"},
     {"method": "GET", "path": "/api/session", "upstream": "identity", "auth": "required"},
     {"method": "GET", "path": "/api/admin/session", "upstream": "identity", "auth": "required"},
-    {"method": "GET", "path": "/.well-known/jwks.json", "upstream": "identity", "auth": "public"}
+    {"method": "GET", "path": "/.well-known/jwks.json", "upstream": "identity", "auth": "public"},
+    {"method": "POST", "path": "/api/payments", "upstream": "payments", "auth": "required", "payment_service_token": true},
+    {"method": "GET", "path": "/api/payments", "upstream": "payments", "auth": "required", "payment_service_token": true},
+    {"method": "GET", "path": "/api/payments/{id}", "upstream": "payments", "auth": "required", "payment_service_token": true},
+    {"method": "PATCH", "path": "/api/payments/{id}", "upstream": "payments", "auth": "required", "payment_service_token": true},
+    {"method": "DELETE", "path": "/api/payments/{id}", "upstream": "payments", "auth": "required", "payment_service_token": true}
   ]
 }

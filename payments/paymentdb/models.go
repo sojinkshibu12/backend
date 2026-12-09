@@ -38,19 +38,22 @@ type Outbox struct {
 }
 
 type Payment struct {
-	ID                uuid.UUID   `json:"id"`
-	CustomerID        uuid.UUID   `json:"customer_id"`
-	AmountMinor       int64       `json:"amount_minor"`
-	Currency          string      `json:"currency"`
-	Status            string      `json:"status"`
-	IdempotencyScope  string      `json:"idempotency_scope"`
-	IdempotencyKey    string      `json:"idempotency_key"`
-	Description       pgtype.Text `json:"description"`
-	CreatedAt         time.Time   `json:"created_at"`
-	UpdatedAt         time.Time   `json:"updated_at"`
-	StripeSessionID   pgtype.Text `json:"stripe_session_id"`
-	StripeCheckoutUrl pgtype.Text `json:"stripe_checkout_url"`
-	StripeIntentID    pgtype.Text `json:"stripe_intent_id"`
+	ID                        uuid.UUID   `json:"id"`
+	CustomerID                uuid.UUID   `json:"customer_id"`
+	AmountMinor               int64       `json:"amount_minor"`
+	Currency                  string      `json:"currency"`
+	Status                    string      `json:"status"`
+	IdempotencyScope          string      `json:"idempotency_scope"`
+	IdempotencyKey            string      `json:"idempotency_key"`
+	Description               pgtype.Text `json:"description"`
+	CreatedAt                 time.Time   `json:"created_at"`
+	UpdatedAt                 time.Time   `json:"updated_at"`
+	StripeSessionID           pgtype.Text `json:"stripe_session_id"`
+	StripeCheckoutUrl         pgtype.Text `json:"stripe_checkout_url"`
+	StripeIntentID            pgtype.Text `json:"stripe_intent_id"`
+	WalletAccountID           *uuid.UUID  `json:"wallet_account_id"`
+	WalletCreditTransactionID *uuid.UUID  `json:"wallet_credit_transaction_id"`
+	WalletCreditDueAt         *time.Time  `json:"wallet_credit_due_at"`
 }
 
 type PaymentEvent struct {
@@ -62,16 +65,21 @@ type PaymentEvent struct {
 }
 
 type Refund struct {
-	ID               uuid.UUID   `json:"id"`
-	PaymentID        uuid.UUID   `json:"payment_id"`
-	EventID          *uuid.UUID  `json:"event_id"`
-	AmountMinor      int64       `json:"amount_minor"`
-	Currency         string      `json:"currency"`
-	Status           string      `json:"status"`
-	Reason           pgtype.Text `json:"reason"`
-	IdempotencyScope string      `json:"idempotency_scope"`
-	IdempotencyKey   string      `json:"idempotency_key"`
-	CreatedAt        time.Time   `json:"created_at"`
-	UpdatedAt        time.Time   `json:"updated_at"`
-	StripeRefundID   pgtype.Text `json:"stripe_refund_id"`
+	ID                         uuid.UUID   `json:"id"`
+	PaymentID                  uuid.UUID   `json:"payment_id"`
+	EventID                    *uuid.UUID  `json:"event_id"`
+	AmountMinor                int64       `json:"amount_minor"`
+	Currency                   string      `json:"currency"`
+	Status                     string      `json:"status"`
+	Reason                     pgtype.Text `json:"reason"`
+	IdempotencyScope           string      `json:"idempotency_scope"`
+	IdempotencyKey             string      `json:"idempotency_key"`
+	CreatedAt                  time.Time   `json:"created_at"`
+	UpdatedAt                  time.Time   `json:"updated_at"`
+	StripeRefundID             pgtype.Text `json:"stripe_refund_id"`
+	WalletDebitTransactionID   *uuid.UUID  `json:"wallet_debit_transaction_id"`
+	WalletRestoreTransactionID *uuid.UUID  `json:"wallet_restore_transaction_id"`
+	WalletRefundStartedAt      *time.Time  `json:"wallet_refund_started_at"`
+	WalletRefundDueAt          *time.Time  `json:"wallet_refund_due_at"`
+	WalletRefundIssue          pgtype.Text `json:"wallet_refund_issue"`
 }

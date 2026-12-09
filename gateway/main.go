@@ -10,6 +10,8 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/sojinkshibu/go-backend/payments/servicetoken"
 )
 
 func main() {
@@ -35,6 +37,14 @@ func main() {
 func serve(ctx context.Context, cfg config, logger *slog.Logger) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	var serviceSigner *servicetoken.Signer
+	if seed := os.Getenv("GATEWAY_PAYMENT_SIGNING_SEED"); seed != "" {
+		signer, err := servicetoken.NewSigner(seed)
+		if err != nil {
+			return err
+		}
+		serviceSigner = signer
+	}
 	keys := newJWKSCache(cfg.JWKS)
 	if err := keys.refresh(ctx); err != nil {
 		logger.Warn("initial JWKS fetch failed", "error", err)
@@ -47,7 +57,7 @@ func serve(ctx context.Context, cfg config, logger *slog.Logger) error {
 	transport.ResponseHeaderTimeout = cfg.UpstreamTimeout.Duration
 	defer transport.CloseIdleConnections()
 	server := &http.Server{
-		Addr: cfg.Listen, Handler: newGateway(cfg, keys, transport, logger),
+		Addr: cfg.Listen, Handler: newGateway(cfg, keys, serviceSigner, transport, logger),
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second,
 		IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10,

@@ -22,6 +22,8 @@ import (
 )
 
 const idempotencyScope = "transaction"
+const walletFundingScope = "stripe.wallet"
+const walletFundingPrefix = "wallet-funding:"
 
 var (
 	ErrValidation        = errors.New("invalid transaction request")
@@ -59,6 +61,7 @@ type Input struct {
 	CounterpartyAccountID uuid.UUID // destination for transfers
 	OwnerID               uuid.UUID // authenticated user
 	reverses              uuid.UUID
+	walletFunding         bool
 }
 
 // ReverseTransfer posts a compensating entry at the recipient's request.
@@ -96,6 +99,10 @@ func (s *Service) Post(ctx context.Context, in Input) (accountdb.Transaction, er
 		return accountdb.Transaction{}, err
 	}
 
+	scope := idempotencyScope
+	if in.walletFunding {
+		scope = walletFundingScope
+	}
 	key := in.IdempotencyKey
 	if key == "" {
 		key = in.ReferenceID
@@ -105,7 +112,7 @@ func (s *Service) Post(ctx context.Context, in Input) (accountdb.Transaction, er
 
 	// Fast path: an already completed key returns the original result.
 	existing, err := s.q.GetIdempotencyKey(ctx, accountdb.GetIdempotencyKeyParams{
-		Scope: idempotencyScope, Key: key,
+		Scope: scope, Key: key,
 	})
 	if err == nil {
 		if existing.RequestHash != hash {
@@ -113,7 +120,7 @@ func (s *Service) Post(ctx context.Context, in Input) (accountdb.Transaction, er
 		}
 		if existing.Status == "completed" {
 			original, err := s.q.GetTransactionByIdempotency(ctx, accountdb.GetTransactionByIdempotencyParams{
-				IdempotencyScope: idempotencyScope, IdempotencyKey: key,
+				IdempotencyScope: scope, IdempotencyKey: key,
 			})
 			if err == nil {
 				return original, nil
@@ -136,7 +143,7 @@ func (s *Service) Post(ctx context.Context, in Input) (accountdb.Transaction, er
 		// The transactions table has an FK to this key, so claim it in the
 		// same transaction that posts the entries.
 		_, err := q.CreateIdempotencyKey(ctx, accountdb.CreateIdempotencyKeyParams{
-			Scope:       idempotencyScope,
+			Scope:       scope,
 			Key:         key,
 			RequestHash: hash,
 			ExpiresAt:   time.Now().Add(24 * time.Hour),
@@ -177,7 +184,7 @@ func (s *Service) Post(ctx context.Context, in Input) (accountdb.Transaction, er
 			Currency:         in.Currency,
 			AmountMinor:      in.AmountMinor,
 			Description:      description,
-			IdempotencyScope: idempotencyScope,
+			IdempotencyScope: scope,
 			IdempotencyKey:   key,
 		})
 		if err != nil {
@@ -242,7 +249,7 @@ func (s *Service) Post(ctx context.Context, in Input) (accountdb.Transaction, er
 			return err
 		}
 		if err := q.CompleteIdempotencyKey(ctx, accountdb.CompleteIdempotencyKeyParams{
-			Scope: idempotencyScope, Key: key, Response: response,
+			Scope: scope, Key: key, Response: response,
 		}); err != nil {
 			return err
 		}
@@ -255,12 +262,36 @@ func (s *Service) Post(ctx context.Context, in Input) (accountdb.Transaction, er
 			return accountdb.Transaction{}, ErrDuplicate
 		}
 		// The posting transaction rolled back; failure must be recorded separately.
-		if in.reverses == uuid.Nil {
+		if in.reverses == uuid.Nil && !in.walletFunding {
 			s.recordFailure(ctx, in, key, hash, err)
 		}
 		return accountdb.Transaction{}, err
 	}
 	return result, nil
+}
+
+// ApplyWalletFunding posts one trusted provider movement. The external record
+// ID and operation keep retries idempotent across the payment and ledger databases.
+func (s *Service) ApplyWalletFunding(ctx context.Context, operation string, recordID, ownerID, accountID uuid.UUID, currency string, amount int64) (uuid.UUID, error) {
+	input := Input{
+		ReferenceID: walletFundingPrefix + operation + ":" + recordID.String(),
+		OwnerID:     ownerID, AccountID: accountID, Currency: currency, AmountMinor: amount, walletFunding: true,
+	}
+	switch operation {
+	case "credit":
+		input.Type, input.Description = "deposit", "Stripe wallet top-up"
+	case "refund":
+		input.Type, input.Description = "withdrawal", "Stripe wallet refund"
+	case "restore":
+		input.Type, input.Description = "deposit", "Stripe wallet refund released"
+	default:
+		return uuid.Nil, ErrValidation
+	}
+	if recordID == uuid.Nil {
+		return uuid.Nil, ErrValidation
+	}
+	txn, err := s.Post(ctx, input)
+	return txn.ID, err
 }
 
 func (s *Service) resolveAccounts(ctx context.Context, q accountdb.Querier, in Input) (uuid.UUID, uuid.UUID, error) {
@@ -408,6 +439,10 @@ func (s *Service) ListByAccount(ctx context.Context, accountID uuid.UUID, limit,
 }
 
 func validate(in Input) error {
+	if !in.walletFunding && (strings.HasPrefix(in.ReferenceID, walletFundingPrefix) ||
+		strings.HasPrefix(in.IdempotencyKey, walletFundingPrefix)) {
+		return ErrValidation
+	}
 	if in.AmountMinor <= 0 || !currencyPattern.MatchString(in.Currency) {
 		return ErrValidation
 	}

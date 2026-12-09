@@ -1,0 +1,192 @@
+openapi: 3.0.3
+info:
+  title: Ledgerline Stripe Wallet Payments
+  version: 1.0.0
+  description: >
+    Funds an owned wallet through Stripe test Checkout. Cookie-authenticated
+    writes require X-Wallet-Request set to 1. Payment history includes earlier
+    standalone Checkout payments.
+servers:
+  - url: http://localhost:8020
+security:
+  - walletSession: []
+  - bearerToken: []
+paths:
+  /api/payments:
+    post:
+      operationId: createWalletCheckout
+      summary: Start an idempotent Checkout session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CheckoutRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/Checkout' }
+        '201': { $ref: '#/components/responses/Checkout' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '502': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    get:
+      operationId: listWalletPayments
+      summary: Read the caller's payment history newest first
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - in: query
+          name: cursor
+          schema: { type: string }
+          description: Opaque next_cursor from the previous page.
+      responses:
+        '200':
+          description: One page of the caller's Stripe payments
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled, payments]
+                properties:
+                  enabled: { type: boolean }
+                  wallet_enabled: { type: boolean, default: false }
+                  next_cursor: { type: string }
+                  payments:
+                    type: array
+                    items: { $ref: '#/components/schemas/Payment' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/payments/{id}/refresh:
+    parameters:
+      - $ref: '#/components/parameters/PaymentID'
+    post:
+      operationId: refreshWalletPayment
+      summary: Check Stripe status and post any confirmed wallet credit
+      responses:
+        '200':
+          description: Current status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, wallet_credited]
+                properties:
+                  status: { type: string }
+                  wallet_credited: { type: boolean }
+                  account_id: { type: string, format: uuid, nullable: true }
+        '404': { $ref: '#/components/responses/Problem' }
+        '502': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/payments/{id}/refund:
+    parameters:
+      - $ref: '#/components/parameters/PaymentID'
+    post:
+      operationId: refundWalletPayment
+      summary: Request or check a full card refund
+      description: >
+        A wallet-funded refund first reserves the same amount from the
+        destination wallet. A verified terminal Stripe failure releases it.
+      responses:
+        '200': { $ref: '#/components/responses/Status' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '502': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/payments/{id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/PaymentID'
+    post:
+      operationId: cancelWalletCheckout
+      summary: Expire the caller's open Checkout session
+      responses:
+        '200': { $ref: '#/components/responses/Status' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/webhooks/stripe:
+    post:
+      operationId: handleWalletStripeEvent
+      summary: Apply a signed Stripe snapshot event
+      security: []
+      parameters:
+        - name: Stripe-Signature
+          in: header
+          required: true
+          schema: { type: string }
+      responses:
+        '204': { description: Event received }
+        '400': { description: Invalid signature or event }
+        '503': { $ref: '#/components/responses/Problem' }
+components:
+  securitySchemes:
+    walletSession: { type: apiKey, in: cookie, name: wallet_session }
+    bearerToken: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    PaymentID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  schemas:
+    CheckoutRequest:
+      type: object
+      additionalProperties: false
+      required: [request_id, amount_minor, currency]
+      properties:
+        request_id: { type: string, format: uuid }
+        amount_minor: { type: integer, format: int64, minimum: 100, maximum: 1000000 }
+        currency: { type: string, enum: [INR, USD, EUR, GBP] }
+        account_id:
+          type: string
+          format: uuid
+          description: Required for wallet funding. Use the ID of an owned active wallet in the same currency. Legacy checkout clients can omit it.
+    Payment:
+      type: object
+      required: [id, amount_minor, currency, status, created_at, wallet_credited, wallet_restored]
+      properties:
+        id: { type: string, format: uuid }
+        amount_minor: { type: integer, format: int64 }
+        currency: { type: string }
+        status: { type: string }
+        created_at: { type: string, format: date-time }
+        checkout_url: { type: string, format: uri }
+        account_id: { type: string, format: uuid }
+        wallet_credited: { type: boolean }
+        wallet_restored: { type: boolean }
+        refund_status: { type: string }
+        refund_issue: { type: string, enum: [needs_funds, needs_review] }
+  responses:
+    Checkout:
+      description: URL of the created or existing Stripe Checkout session
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [checkout_url]
+            properties:
+              checkout_url: { type: string, format: uri }
+    Status:
+      description: Updated operation status
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [status]
+            properties:
+              status: { type: string }
+    Problem:
+      description: Payment request failed
+      content:
+        application/problem+json:
+          schema:
+            type: object
+            required: [type, title, status, detail]
+            properties:
+              type: { type: string, example: 'about:blank' }
+              title: { type: string }
+              status: { type: integer }
+              detail: { type: string }

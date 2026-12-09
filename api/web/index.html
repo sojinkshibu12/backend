@@ -84,20 +84,22 @@
       </section>
 
       <section id="payments" aria-labelledby="payments-title" hidden>
-        <header class="page-title"><div><p class="eyebrow">Stripe Checkout</p><h1 id="payments-title">Payments</h1><p>Make a payment or request a full refund.</p></div><button type="button" class="button secondary" id="refresh-payments">Refresh</button></header>
+        <header class="page-title"><div><p class="eyebrow">Stripe Checkout</p><h1 id="payments-title">Payments</h1><p>Add funds to a wallet and track your payment history.</p></div><button type="button" class="button secondary" id="refresh-payments">Refresh</button></header>
         <div class="panel payment-form-panel">
-          <h2>Make a payment</h2><p>Card details are entered on Stripe’s checkout page. Payments are separate from wallet balances.</p>
+          <h2>Add funds</h2><p>Choose a wallet and pay through Stripe test checkout. Your available balance updates after Stripe confirms the payment.</p>
           <form id="payment-form" class="inline-form">
             <label>Amount<input name="amount" inputmode="decimal" placeholder="0.00" required></label>
-            <label>Currency<select name="currency"><option>INR</option><option>USD</option><option>EUR</option><option>GBP</option></select></label>
+            <label>Destination wallet<select name="account_id" id="payment-wallet" required></select></label>
             <button type="submit" class="button primary">Continue to Stripe</button>
           </form>
+          <p id="payment-wallet-balance" class="muted" role="status"></p>
           <p class="notice" id="payment-notice" role="status"></p>
         </div>
         <div class="panel activity">
-          <div class="panel-heading"><div><h2>Payment history</h2><p>Payment and refund statuses are confirmed by Stripe.</p></div></div>
+          <div class="panel-heading"><div><h2>Payment history</h2><p>Review wallet credits, card payments, and refunds.</p></div></div>
           <div class="table-scroll"><table><thead><tr><th scope="col">Payment</th><th scope="col">Date</th><th scope="col">Amount</th><th scope="col">Status</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead><tbody id="payment-rows"></tbody></table></div>
           <p class="empty" id="payment-empty" hidden>No payments yet.</p>
+          <button type="button" class="button secondary small" id="more-payments" hidden>Load more</button>
         </div>
       </section>
 

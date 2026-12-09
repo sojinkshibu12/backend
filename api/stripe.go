@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,7 +20,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	accountservice "github.com/sojinkshibu/go-backend/account/account"
 	"github.com/sojinkshibu/go-backend/account/logging"
+	transactionservice "github.com/sojinkshibu/go-backend/account/transaction"
+	"github.com/sojinkshibu/go-backend/payments/domain"
+	"github.com/sojinkshibu/go-backend/payments/walletfunding"
 	"github.com/sojinkshibu/go-backend/users/identity"
 )
 
@@ -30,6 +35,9 @@ type stripePayments struct {
 	db                  *pgxpool.Pool
 	client              *http.Client
 	key, secret, origin string
+	walletEnabled       bool
+	wallets             *accountservice.Service
+	funding             *walletfunding.Store
 }
 
 type stripeObject struct {
@@ -44,7 +52,8 @@ type stripeObject struct {
 	Metadata      map[string]string `json:"metadata"`
 }
 
-func configurePayments(ctx context.Context, mux *http.ServeMux, auth *identity.Service, origin *url.URL) (func(), error) {
+func configurePayments(ctx context.Context, mux *http.ServeMux, auth *identity.Service, origin *url.URL,
+	accounts *accountservice.Service, ledger *transactionservice.Service, logger *slog.Logger) (func(), error) {
 	key := strings.TrimSpace(os.Getenv("STRIPE_SECRET_KEY"))
 	secret := strings.TrimSpace(os.Getenv("STRIPE_WEBHOOK_SECRET"))
 	if key == "" && secret == "" {
@@ -69,14 +78,24 @@ func configurePayments(ctx context.Context, mux *http.ServeMux, auth *identity.S
 	p := stripePayments{db: pool, client: &http.Client{
 		Timeout:       8 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, key: key, secret: secret, origin: origin.String()}
+	}, key: key, secret: secret, origin: origin.String(), wallets: accounts,
+		walletEnabled: strings.HasPrefix(kind, "test_"),
+		funding:       walletfunding.New(pool, stripeLedger{ledger: ledger})}
 	mux.HandleFunc("GET /api/payments", auth.Protect(p.list))
 	mux.HandleFunc("POST /api/payments", auth.Protect(p.checkout))
 	mux.HandleFunc("POST /api/payments/{id}/refund", auth.Protect(p.refund))
 	mux.HandleFunc("POST /api/payments/{id}/cancel", auth.Protect(p.cancel))
 	mux.HandleFunc("POST /api/payments/{id}/refresh", auth.Protect(p.refreshCheckout))
 	mux.HandleFunc("POST /api/webhooks/stripe", p.webhook)
-	return pool.Close, nil
+	workerCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if p.walletEnabled {
+			p.runFunding(workerCtx, logger)
+		}
+	}()
+	return func() { stop(); <-done; pool.Close() }, nil
 }
 
 func (p stripePayments) post(ctx context.Context, endpoint, idempotency string, values url.Values) (stripeObject, error) {
@@ -108,7 +127,15 @@ func (p stripePayments) do(req *http.Request) (stripeObject, error) {
 }
 
 func paymentError(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, map[string]string{"error": message})
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Type   string `json:"type"`
+		Title  string `json:"title"`
+		Status int    `json:"status"`
+		Detail string `json:"detail"`
+		Error  string `json:"error"`
+	}{"about:blank", http.StatusText(status), status, message, message})
 }
 
 func paymentDBError(w http.ResponseWriter, r *http.Request, err error) {
@@ -117,108 +144,120 @@ func paymentDBError(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func (p stripePayments) list(w http.ResponseWriter, r *http.Request, owner uuid.UUID) {
-	rows, err := p.db.Query(r.Context(), `SELECT p.id, p.amount_minor, p.currency, p.status, p.created_at,
-		p.stripe_checkout_url, COALESCE(f.status, '') FROM payments p
-		LEFT JOIN refunds f ON f.payment_id=p.id AND f.idempotency_scope=$2
-		WHERE p.customer_id=$1 AND p.idempotency_scope=$3 ORDER BY p.created_at DESC, p.id DESC LIMIT 100`, owner, refundScope, checkoutScope)
+	query := r.URL.Query()
+	limit := 20
+	if query.Has("limit") {
+		value, err := strconv.Atoi(query.Get("limit"))
+		if err != nil || value < 1 || value > 100 {
+			paymentError(w, http.StatusBadRequest, "Limit must be an integer from 1 through 100.")
+			return
+		}
+		limit = value
+	}
+	var before *walletfunding.Cursor
+	if query.Has("cursor") {
+		var err error
+		before, err = walletfunding.ParseCursor(query.Get("cursor"))
+		if err != nil {
+			paymentError(w, http.StatusBadRequest, "Cursor must be the next_cursor from a payment history response.")
+			return
+		}
+	}
+	records, next, err := p.funding.History(r.Context(), owner, before, limit)
 	if err != nil {
 		paymentDBError(w, r, err)
 		return
 	}
-	defer rows.Close()
 	type payment struct {
-		ID           uuid.UUID `json:"id"`
-		Amount       int64     `json:"amount_minor"`
-		Currency     string    `json:"currency"`
-		Status       string    `json:"status"`
-		Created      time.Time `json:"created_at"`
-		CheckoutURL  *string   `json:"checkout_url,omitempty"`
-		RefundStatus string    `json:"refund_status,omitempty"`
+		ID             uuid.UUID  `json:"id"`
+		Amount         int64      `json:"amount_minor"`
+		Currency       string     `json:"currency"`
+		Status         string     `json:"status"`
+		Created        time.Time  `json:"created_at"`
+		CheckoutURL    *string    `json:"checkout_url,omitempty"`
+		RefundStatus   string     `json:"refund_status,omitempty"`
+		AccountID      *uuid.UUID `json:"account_id,omitempty"`
+		WalletCredited bool       `json:"wallet_credited"`
+		RefundIssue    string     `json:"refund_issue,omitempty"`
+		WalletRestored bool       `json:"wallet_restored"`
 	}
-	items := []payment{}
-	for rows.Next() {
-		var item payment
-		if err := rows.Scan(&item.ID, &item.Amount, &item.Currency, &item.Status, &item.Created, &item.CheckoutURL, &item.RefundStatus); err != nil {
-			paymentDBError(w, r, err)
-			return
-		}
+	items := make([]payment, 0, len(records))
+	for _, record := range records {
+		item := payment{ID: record.ID, Amount: record.Money.Minor, Currency: string(record.Money.Currency),
+			Status: string(record.Status), Created: record.CreatedAt, CheckoutURL: record.URL, RefundStatus: record.RefundStatus,
+			AccountID: record.WalletID, WalletCredited: record.Credited, RefundIssue: record.RefundIssue, WalletRestored: record.Restored}
 		if item.Status != "pending" {
 			item.CheckoutURL = nil
 		}
 		items = append(items, item)
 	}
-	if rows.Err() != nil {
-		paymentDBError(w, r, rows.Err())
-		return
+	result := map[string]any{"enabled": true, "wallet_enabled": p.walletEnabled, "payments": items}
+	if next != nil {
+		result["next_cursor"] = next.Encode()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "payments": items})
+	writeJSON(w, http.StatusOK, result)
+}
+
+type checkoutRequest struct {
+	RequestID uuid.UUID  `json:"request_id"`
+	Amount    int64      `json:"amount_minor"`
+	Currency  string     `json:"currency"`
+	AccountID *uuid.UUID `json:"account_id,omitempty"`
 }
 
 func (p stripePayments) checkout(w http.ResponseWriter, r *http.Request, owner uuid.UUID) {
-	var request struct {
-		RequestID uuid.UUID `json:"request_id"`
-		Amount    int64     `json:"amount_minor"`
-		Currency  string    `json:"currency"`
-	}
-	if !walletJSON(w, r, &request) {
+	var request checkoutRequest
+	if !readCheckoutJSON(w, r, &request) {
 		return
 	}
-	if request.RequestID == uuid.Nil || !supportedCurrency(request.Currency) || request.Amount < 100 || request.Amount > 1_000_000 {
+	money, err := domain.NewMoney(request.Amount, request.Currency)
+	if err != nil || request.RequestID == uuid.Nil || !supportedCurrency(request.Currency) || money.Minor < 100 || money.Minor > 1_000_000 {
 		paymentError(w, http.StatusBadRequest, "Enter an amount between 1.00 and 10,000.00 in a supported currency.")
 		return
 	}
 	ctx := r.Context()
-	key := owner.String() + ":" + request.RequestID.String()
-	tx, err := p.db.Begin(ctx)
+	if request.AccountID != nil {
+		if !p.walletEnabled {
+			paymentError(w, http.StatusConflict, "Wallet top-ups require Stripe test mode.")
+			return
+		}
+		if !p.checkFundingWallet(w, r, owner, *request.AccountID, request.Currency) {
+			return
+		}
+	}
+	stored, err := p.funding.Checkout(ctx, owner, request.RequestID, money, request.AccountID)
 	if err != nil {
 		paymentDBError(w, r, err)
 		return
 	}
-	defer tx.Rollback(ctx)
-	if _, err = tx.Exec(ctx, `INSERT INTO idempotency_keys (scope,key,request_hash,expires_at)
-		VALUES ($1,$2,$3,NOW()+interval '1 day') ON CONFLICT (scope,key) DO NOTHING`,
-		checkoutScope, key, fmt.Sprintf("%s:%d", request.Currency, request.Amount)); err != nil {
-		paymentDBError(w, r, err)
-		return
-	}
-	var id uuid.UUID
-	var amount int64
-	var currency, status string
-	var existing *string
-	var created time.Time
-	err = tx.QueryRow(ctx, `INSERT INTO payments (customer_id,amount_minor,currency,idempotency_scope,idempotency_key)
-		VALUES ($1,$2,$3,$4,$5) ON CONFLICT (idempotency_scope,idempotency_key)
-		DO UPDATE SET idempotency_key=EXCLUDED.idempotency_key
-		RETURNING id,amount_minor,currency,status,stripe_checkout_url,created_at`,
-		owner, request.Amount, request.Currency, checkoutScope, key).Scan(&id, &amount, &currency, &status, &existing, &created)
-	if err == nil {
-		err = tx.Commit(ctx)
-	}
-	if err != nil {
-		paymentDBError(w, r, err)
-		return
-	}
-	if amount != request.Amount || currency != request.Currency || status != "pending" || time.Since(created) >= 23*time.Hour {
+	if stored.Money != money || !sameWallet(stored.WalletID, request.AccountID) ||
+		stored.Status != domain.Pending || time.Since(stored.CreatedAt) >= 23*time.Hour {
 		paymentError(w, http.StatusConflict, "This payment request cannot be reused.")
 		return
 	}
-	if existing != nil {
-		writeJSON(w, http.StatusOK, map[string]string{"checkout_url": *existing})
+	if stored.URL != nil {
+		writeJSON(w, http.StatusOK, map[string]string{"checkout_url": *stored.URL})
 		return
 	}
+	id := stored.ID
+	product := "Wallet portal payment"
+	if stored.WalletID != nil {
+		product = "Ledgerline wallet top-up"
+	}
 	result, err := p.post(ctx, "checkout/sessions", "wallet-checkout-"+id.String(), url.Values{
-		"mode": {"payment"}, "success_url": {p.origin + "/?checkout=complete"}, "cancel_url": {p.origin + "/?checkout=cancelled"},
+		"mode": {"payment"}, "success_url": {p.origin + "/?checkout=complete&payment=" + id.String()}, "cancel_url": {p.origin + "/?checkout=cancelled"},
 		"payment_method_types[0]": {"card"}, "line_items[0][quantity]": {"1"},
-		"line_items[0][price_data][currency]":           {strings.ToLower(currency)},
-		"line_items[0][price_data][unit_amount]":        {strconv.FormatInt(amount, 10)},
-		"line_items[0][price_data][product_data][name]": {"Wallet portal payment"},
+		"line_items[0][price_data][currency]":           {strings.ToLower(string(money.Currency))},
+		"line_items[0][price_data][unit_amount]":        {strconv.FormatInt(money.Minor, 10)},
+		"line_items[0][price_data][product_data][name]": {product},
 		"client_reference_id":                           {id.String()}, "metadata[payment_id]": {id.String()},
 	})
 	if err != nil || !validCheckoutURL(result.URL) {
 		paymentError(w, http.StatusBadGateway, "Stripe Checkout is unavailable for this request. Retry the same payment.")
 		return
 	}
-	_, err = p.db.Exec(ctx, `UPDATE payments SET stripe_session_id=$2,stripe_checkout_url=$3 WHERE id=$1`, id, result.ID, result.URL)
+	_, err = p.db.Exec(ctx, `UPDATE payments SET stripe_session_id=$3,stripe_checkout_url=$4
+		WHERE id=$1 AND customer_id=$2 AND status='pending' AND (stripe_session_id IS NULL OR stripe_session_id=$3)`, id, owner, result.ID, result.URL)
 	if err != nil {
 		paymentDBError(w, r, err)
 		return
@@ -253,7 +292,7 @@ func (p stripePayments) refreshCheckout(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if status != "pending" || sessionID == nil {
-		writeJSON(w, http.StatusOK, map[string]string{"status": status})
+		p.writeCheckoutStatus(w, r, owner, id)
 		return
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.stripe.com/v1/checkout/sessions/"+url.PathEscape(*sessionID), nil)
@@ -277,24 +316,19 @@ func (p stripePayments) refreshCheckout(w http.ResponseWriter, r *http.Request, 
 	} else if checkout.Status == "expired" {
 		err = p.recordExpiredCheckout(ctx, checkout, id)
 	}
-	if err == nil {
-		err = p.db.QueryRow(ctx, `SELECT status FROM payments WHERE id=$1`, id).Scan(&status)
-	}
 	if err != nil {
 		paymentDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": status})
+	p.writeCheckoutStatus(w, r, owner, id)
 }
 
 func (p stripePayments) recordCapturedCheckout(ctx context.Context, checkout stripeObject, id uuid.UUID) error {
-	_, err := p.db.Exec(ctx, `UPDATE payments SET status='captured',stripe_session_id=$2,
-		stripe_intent_id=$3,stripe_checkout_url=NULL WHERE id=$1 AND idempotency_scope=$4
-		AND amount_minor=$5 AND currency=$6 AND status IN ('pending','captured')
-		AND (stripe_session_id IS NULL OR stripe_session_id=$2)
-		AND (stripe_intent_id IS NULL OR stripe_intent_id=$3)`,
-		id, checkout.ID, checkout.PaymentIntent, checkoutScope, checkout.AmountTotal, strings.ToUpper(checkout.Currency))
-	return err
+	money, err := domain.NewMoney(checkout.AmountTotal, strings.ToUpper(checkout.Currency))
+	if err != nil {
+		return nil
+	}
+	return p.funding.Capture(ctx, id, checkout.ID, checkout.PaymentIntent, money, p.walletEnabled)
 }
 
 func (p stripePayments) recordExpiredCheckout(ctx context.Context, checkout stripeObject, id uuid.UUID) error {
@@ -337,7 +371,7 @@ func (p stripePayments) cancel(w http.ResponseWriter, r *http.Request, owner uui
 		return
 	}
 	tag, err := p.db.Exec(ctx, `UPDATE payments SET status='canceled',stripe_checkout_url=NULL
-		WHERE id=$1 AND stripe_session_id=$2 AND status IN ('pending','canceled')`, id, *sessionID)
+		WHERE id=$1 AND stripe_session_id=$2 AND customer_id=$3 AND status IN ('pending','canceled')`, id, *sessionID, owner)
 	if err != nil {
 		paymentDBError(w, r, err)
 		return
@@ -356,55 +390,43 @@ func (p stripePayments) refund(w http.ResponseWriter, r *http.Request, owner uui
 		return
 	}
 	ctx := r.Context()
-	var intent, currency string
-	var amount int64
-	err = p.db.QueryRow(ctx, `SELECT stripe_intent_id, amount_minor, currency FROM payments
-		WHERE id=$1 AND customer_id=$2 AND idempotency_scope=$3 AND status='captured' AND stripe_intent_id IS NOT NULL`,
-		id, owner, checkoutScope).Scan(&intent, &amount, &currency)
-	if errors.Is(err, pgx.ErrNoRows) {
+	intent, err := p.funding.RequestRefund(ctx, owner, id, p.walletEnabled)
+	switch {
+	case errors.Is(err, walletfunding.ErrNotFound):
 		paymentError(w, http.StatusNotFound, "Captured payment not found.")
 		return
-	}
-	if err != nil {
+	case errors.Is(err, walletfunding.ErrCreditPending):
+		paymentError(w, http.StatusConflict, "The wallet top-up must be credited in Stripe test mode before it can be refunded.")
+		return
+	case err != nil:
 		paymentDBError(w, r, err)
 		return
 	}
-	key := id.String()
-	tx, err := p.db.Begin(ctx)
-	if err != nil {
-		paymentDBError(w, r, err)
+	refundID, status := intent.ID, intent.Status
+	if intent.WalletFunded {
+		status, err := p.processWalletRefund(ctx, refundID, true)
+		switch {
+		case errors.Is(err, walletfunding.ErrInsufficientFunds):
+			paymentError(w, http.StatusUnprocessableEntity, "Your wallet needs enough available funds to cover this refund.")
+		case errors.Is(err, walletfunding.ErrRefundReview):
+			paymentError(w, http.StatusConflict, "This refund requires reconciliation before another attempt.")
+		case err != nil:
+			paymentError(w, http.StatusBadGateway, "The wallet refund is queued. Check its status again shortly.")
+		default:
+			writeJSON(w, http.StatusOK, map[string]string{"status": status})
+		}
 		return
 	}
-	defer tx.Rollback(ctx)
-	_, err = tx.Exec(ctx, `INSERT INTO idempotency_keys (scope,key,request_hash,expires_at)
-		VALUES ($1,$2,$2,NOW()+interval '1 day') ON CONFLICT (scope,key) DO NOTHING`, refundScope, key)
-	var refundID uuid.UUID
-	var status string
-	var stripeID *string
-	var created time.Time
-	if err == nil {
-		err = tx.QueryRow(ctx, `INSERT INTO refunds (payment_id,amount_minor,currency,idempotency_scope,idempotency_key)
-			VALUES ($1,$2,$3,$4,$5) ON CONFLICT (idempotency_scope,idempotency_key)
-			DO UPDATE SET idempotency_key=EXCLUDED.idempotency_key RETURNING id,status,stripe_refund_id,created_at`,
-			id, amount, currency, refundScope, key).Scan(&refundID, &status, &stripeID, &created)
-	}
-	if err == nil {
-		err = tx.Commit(ctx)
-	}
-	if err != nil {
-		paymentDBError(w, r, err)
-		return
-	}
-	if stripeID != nil {
+	if intent.StripeID != nil {
 		writeJSON(w, http.StatusOK, map[string]string{"status": status})
 		return
 	}
-	if time.Since(created) >= 23*time.Hour {
+	if time.Since(intent.CreatedAt) >= 23*time.Hour {
 		paymentError(w, http.StatusConflict, "This refund needs reconciliation before it can be retried.")
 		return
 	}
 	result, err := p.post(ctx, "refunds", "wallet-refund-"+refundID.String(), url.Values{
-		"payment_intent": {intent}, "amount": {strconv.FormatInt(amount, 10)}, "metadata[refund_id]": {refundID.String()},
+		"payment_intent": {intent.Intent}, "amount": {strconv.FormatInt(intent.Amount, 10)}, "metadata[refund_id]": {refundID.String()},
 	})
 	if err != nil {
 		paymentError(w, http.StatusBadGateway, "Stripe could not confirm the refund. Retry this same refund.")
@@ -425,13 +447,7 @@ func (p stripePayments) recordRefund(ctx context.Context, object stripeObject, i
 	default:
 		status = "pending"
 	}
-	err := p.db.QueryRow(ctx, `UPDATE refunds f SET stripe_refund_id=$1,
-		status=CASE WHEN f.status='pending' THEN $2 ELSE f.status END
-		FROM payments p WHERE f.id=$3 AND f.idempotency_scope=$4 AND p.id=f.payment_id
-		AND p.stripe_intent_id=$5 AND f.amount_minor=$6 AND f.currency=$7
-		AND (f.stripe_refund_id IS NULL OR f.stripe_refund_id=$1) RETURNING f.status`,
-		object.ID, status, id, refundScope, object.PaymentIntent, object.Amount, strings.ToUpper(object.Currency)).Scan(&status)
-	return status, err
+	return p.funding.RecordRefund(ctx, id, object.ID, object.PaymentIntent, strings.ToUpper(object.Currency), status, object.Amount)
 }
 
 func validStripeSignature(secret, header string, body []byte, now time.Time) bool {

@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rs/cors"
+	"github.com/sojinkshibu/go-backend/payments/servicetoken"
 )
 
 const correlationHeader = "X-Correlation-ID"
@@ -26,10 +27,11 @@ const rolesHeader = "X-User-Roles"
 
 type correlationKey struct{}
 type principalKey struct{}
+type serviceTokenKey struct{}
 
 var correlationPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$`)
 
-func newGateway(cfg config, keys *jwksCache, transport http.RoundTripper, logger *slog.Logger) http.Handler {
+func newGateway(cfg config, keys *jwksCache, serviceSigner *servicetoken.Signer, transport http.RoundTripper, logger *slog.Logger) http.Handler {
 	router := http.NewServeMux()
 	router.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, "status", "ok")
@@ -73,6 +75,18 @@ func newGateway(cfg config, keys *jwksCache, transport http.RoundTripper, logger
 					return
 				}
 				ctx = context.WithValue(ctx, principalKey{}, user)
+				if route.PaymentServiceToken {
+					if serviceSigner == nil {
+						writeJSON(w, http.StatusServiceUnavailable, "error", "Payment service authentication is not configured.")
+						return
+					}
+					token, err := serviceSigner.Issue(user.userID, r.Method, r.URL.Path, time.Now())
+					if err != nil {
+						writeJSON(w, http.StatusServiceUnavailable, "error", "Could not authorize the payment request.")
+						return
+					}
+					ctx = context.WithValue(ctx, serviceTokenKey{}, token)
+				}
 			}
 			if !limitBody(w, r, cfg.MaxBodyBytes) {
 				return
@@ -101,8 +115,8 @@ func newGateway(cfg config, keys *jwksCache, transport http.RoundTripper, logger
 	withCORS := cors.New(cors.Options{
 		AllowOriginFunc:  func(origin string) bool { return allowedOrigins[origin] },
 		AllowedMethods:   []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
-		AllowedHeaders:   []string{"Authorization", "Content-Type", correlationHeader, "X-Wallet-Request"},
-		ExposedHeaders:   []string{correlationHeader, "Retry-After"},
+		AllowedHeaders:   []string{"Authorization", "Content-Type", correlationHeader, "X-Wallet-Request", "Idempotency-Key"},
+		ExposedHeaders:   []string{correlationHeader, "Retry-After", "Location"},
 		AllowCredentials: true,
 	}).Handler(limitIP)
 	return correlate(withCORS)
@@ -154,6 +168,10 @@ func newProxy(target *url.URL, transport http.RoundTripper, logger *slog.Logger)
 			if user, ok := request.In.Context().Value(principalKey{}).(principal); ok {
 				request.Out.Header.Set(userIDHeader, user.userID.String())
 				request.Out.Header.Set(rolesHeader, strings.Join(user.roles, ","))
+			}
+			if token, ok := request.In.Context().Value(serviceTokenKey{}).(string); ok {
+				request.Out.Header.Set("Authorization", "Bearer "+token)
+				request.Out.Header.Del("Cookie")
 			}
 		},
 		ModifyResponse: func(response *http.Response) error {

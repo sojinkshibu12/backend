@@ -29,6 +29,7 @@ type Querier interface {
 	GetAccountByID(ctx context.Context, id uuid.UUID) (Account, error)
 	GetAccountByOwnerAndCurrency(ctx context.Context, arg GetAccountByOwnerAndCurrencyParams) (Account, error)
 	GetIdempotencyKey(ctx context.Context, arg GetIdempotencyKeyParams) (IdempotencyKey, error)
+	GetOwnedAccountByID(ctx context.Context, arg GetOwnedAccountByIDParams) (Account, error)
 	GetPlatformAccount(ctx context.Context, arg GetPlatformAccountParams) (Account, error)
 	GetTransactionByID(ctx context.Context, id uuid.UUID) (Transaction, error)
 	GetTransactionByIdempotency(ctx context.Context, arg GetTransactionByIdempotencyParams) (Transaction, error)

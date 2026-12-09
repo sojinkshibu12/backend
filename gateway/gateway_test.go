@@ -17,6 +17,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/sojinkshibu/go-backend/payments/servicetoken"
 )
 
 type signingKey struct {
@@ -119,7 +120,7 @@ func (f *gatewayFixture) handler(t *testing.T) http.Handler {
 	if err := f.cache.refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return newGateway(f.cfg, f.cache, f.upstream.Client().Transport, f.logger)
+	return newGateway(f.cfg, f.cache, nil, f.upstream.Client().Transport, f.logger)
 }
 
 func (f *gatewayFixture) bearer(t *testing.T, subject string) string {
@@ -344,5 +345,54 @@ func TestGatewayRateLimitsPerUserAndIP(t *testing.T) {
 	}
 	if len(f.hits) != 2 {
 		t.Fatal("rate limited requests reached the upstream")
+	}
+}
+
+func TestGatewayDelegatesPaymentRequests(t *testing.T) {
+	f := newFixture(t)
+	seed, public, err := servicetoken.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := servicetoken.NewSigner(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := servicetoken.NewVerifier(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := uuid.New()
+	paymentPath := "/api/payments/" + uuid.NewString()
+	edgeToken := f.bearer(t, owner.String())
+	var hits atomic.Int64
+	payment := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		id, err := verifier.Verify(token, r.Method, r.URL.Path)
+		if err != nil || id != owner || token == edgeToken || r.Header.Get("Cookie") != "" || r.Header.Get("X-User-ID") != owner.String() {
+			t.Error("gateway did not delegate only the verified payment identity")
+			w.WriteHeader(401)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(payment.Close)
+	f.cfg.Upstreams["payments"] = payment.URL
+	disabled := f.handler(t)
+	if got := call(disabled, http.MethodGet, paymentPath, edgeToken, "198.51.100.5:1000"); got.Code != 503 {
+		t.Fatalf("unconfigured payment signer returned %d", got.Code)
+	}
+	edge := newGateway(f.cfg, f.cache, signer, f.upstream.Client().Transport, f.logger)
+	if got := call(edge, http.MethodGet, paymentPath, "", "198.51.100.5:1000"); got.Code != 401 {
+		t.Fatalf("unverified payment request returned %d", got.Code)
+	}
+	req := httptest.NewRequest(http.MethodGet, paymentPath, nil)
+	req.AddCookie(&http.Cookie{Name: "wallet_session", Value: edgeToken})
+	req.Header.Set("X-User-ID", uuid.NewString())
+	rec := httptest.NewRecorder()
+	edge.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || hits.Load() != 1 {
+		t.Fatalf("authorized payment request returned %d, upstream got %d requests", rec.Code, hits.Load())
 	}
 }

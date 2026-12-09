@@ -1,0 +1,165 @@
+openapi: 3.0.3
+info:
+  title: Ledgerline Core Payments API
+  version: 1.0.0
+  description: >-
+    Creates and manages core payment records owned by the authenticated user.
+    The gateway accepts an Identity access token and delegates a short-lived
+    service JWT to the private payment service.
+servers:
+  - url: http://localhost:8022
+security:
+  - accessToken: []
+paths:
+  /api/payments:
+    post:
+      operationId: createPayment
+      summary: Create a pending payment record
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$' }
+          description: Reuse with the same input to retrieve the same payment. Keys are scoped to the user.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreatePayment' }
+      responses:
+        '201': { $ref: '#/components/responses/Payment' }
+        '200': { $ref: '#/components/responses/PaymentReplay' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    get:
+      operationId: listPayments
+      summary: List the caller's payments newest first
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string }
+          description: Opaque next_cursor from a previous response.
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        '200':
+          description: One page of payments
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [payments]
+                properties:
+                  payments:
+                    type: array
+                    items: { $ref: '#/components/schemas/Payment' }
+                  next_cursor: { type: string }
+        '400': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /api/payments/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getPayment
+      summary: Read an owned payment
+      responses:
+        '200':
+          description: Payment found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Payment' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: updatePaymentDescription
+      summary: Update the description of an owned pending payment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [description]
+              properties:
+                description: { type: string, maxLength: 500, description: Use an empty string to clear the description. }
+      responses:
+        '200':
+          description: Payment updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Payment' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: cancelPayment
+      summary: Cancel an owned pending payment and keep its history
+      responses:
+        '204': { description: Canceled or already canceled }
+        '400': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+components:
+  securitySchemes:
+    accessToken: { type: http, scheme: bearer, bearerFormat: JWT }
+  schemas:
+    CreatePayment:
+      type: object
+      additionalProperties: false
+      required: [amount_minor, currency]
+      properties:
+        amount_minor: { type: integer, format: int64, minimum: 1, description: Amount in the currency's minor units. }
+        currency: { type: string, pattern: '^[A-Z]{3}$', description: An uppercase ISO 4217 currency code. }
+        description: { type: string, maxLength: 500, description: At most 500 UTF-8 bytes. }
+    Payment:
+      type: object
+      required: [id, amount_minor, currency, status, description, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        amount_minor: { type: integer, format: int64 }
+        currency: { type: string }
+        status: { type: string, enum: [pending, authorized, captured, failed, canceled] }
+        description: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Problem:
+      type: object
+      required: [type, title, status, detail, instance]
+      properties:
+        type: { type: string, format: uri, example: 'about:blank' }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string, format: uri-reference }
+  responses:
+    Payment:
+      description: Payment created
+      headers:
+        Location: { schema: { type: string } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Payment' }
+    PaymentReplay:
+      description: Existing payment for the same idempotency key
+      headers:
+        Location: { schema: { type: string } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Payment' }
+    Problem:
+      description: Request could not be completed
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }

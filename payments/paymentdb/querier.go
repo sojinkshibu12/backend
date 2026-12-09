@@ -11,6 +11,8 @@ import (
 )
 
 type Querier interface {
+	CancelOwnedCorePayment(ctx context.Context, arg CancelOwnedCorePaymentParams) (Payment, error)
+	ClaimCorePaymentKey(ctx context.Context, arg ClaimCorePaymentKeyParams) (int64, error)
 	CompleteIdempotencyKey(ctx context.Context, arg CompleteIdempotencyKeyParams) error
 	CreateIdempotencyKey(ctx context.Context, arg CreateIdempotencyKeyParams) (IdempotencyKey, error)
 	CreateOutboxEvent(ctx context.Context, arg CreateOutboxEventParams) (Outbox, error)
@@ -20,15 +22,20 @@ type Querier interface {
 	DeleteExpiredIdempotencyKeys(ctx context.Context) error
 	FailIdempotencyKey(ctx context.Context, arg FailIdempotencyKeyParams) error
 	GetIdempotencyKey(ctx context.Context, arg GetIdempotencyKeyParams) (IdempotencyKey, error)
+	GetOwnedCorePayment(ctx context.Context, arg GetOwnedCorePaymentParams) (Payment, error)
+	GetOwnedCorePaymentByKey(ctx context.Context, arg GetOwnedCorePaymentByKeyParams) (Payment, error)
 	GetPaymentByID(ctx context.Context, id uuid.UUID) (Payment, error)
 	GetPaymentByIdempotency(ctx context.Context, arg GetPaymentByIdempotencyParams) (Payment, error)
 	GetRefundByID(ctx context.Context, id uuid.UUID) (Refund, error)
+	ListOwnedCorePayments(ctx context.Context, arg ListOwnedCorePaymentsParams) ([]Payment, error)
 	ListPaymentEvents(ctx context.Context, paymentID uuid.UUID) ([]PaymentEvent, error)
 	ListPaymentsByCustomer(ctx context.Context, arg ListPaymentsByCustomerParams) ([]Payment, error)
 	ListPendingOutboxEvents(ctx context.Context, limit int32) ([]Outbox, error)
 	ListRefundsByPayment(ctx context.Context, paymentID uuid.UUID) ([]Refund, error)
+	LockOwnedCorePayment(ctx context.Context, arg LockOwnedCorePaymentParams) (Payment, error)
 	MarkOutboxFailed(ctx context.Context, arg MarkOutboxFailedParams) error
 	MarkOutboxPublished(ctx context.Context, id uuid.UUID) error
+	UpdateOwnedCorePaymentDescription(ctx context.Context, arg UpdateOwnedCorePaymentDescriptionParams) (Payment, error)
 	UpdatePaymentStatus(ctx context.Context, arg UpdatePaymentStatusParams) error
 	UpdateRefundStatus(ctx context.Context, arg UpdateRefundStatusParams) error
 }

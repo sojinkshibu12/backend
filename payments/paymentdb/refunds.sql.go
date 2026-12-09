@@ -18,7 +18,7 @@ INSERT INTO refunds (
     idempotency_scope, idempotency_key
 )
 VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, payment_id, event_id, amount_minor, currency, status, reason, idempotency_scope, idempotency_key, created_at, updated_at, stripe_refund_id
+RETURNING id, payment_id, event_id, amount_minor, currency, status, reason, idempotency_scope, idempotency_key, created_at, updated_at, stripe_refund_id, wallet_debit_transaction_id, wallet_restore_transaction_id, wallet_refund_started_at, wallet_refund_due_at, wallet_refund_issue
 `
 
 type CreateRefundParams struct {
@@ -53,12 +53,17 @@ func (q *Queries) CreateRefund(ctx context.Context, arg CreateRefundParams) (Ref
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.StripeRefundID,
+		&i.WalletDebitTransactionID,
+		&i.WalletRestoreTransactionID,
+		&i.WalletRefundStartedAt,
+		&i.WalletRefundDueAt,
+		&i.WalletRefundIssue,
 	)
 	return i, err
 }
 
 const getRefundByID = `-- name: GetRefundByID :one
-SELECT id, payment_id, event_id, amount_minor, currency, status, reason, idempotency_scope, idempotency_key, created_at, updated_at, stripe_refund_id
+SELECT id, payment_id, event_id, amount_minor, currency, status, reason, idempotency_scope, idempotency_key, created_at, updated_at, stripe_refund_id, wallet_debit_transaction_id, wallet_restore_transaction_id, wallet_refund_started_at, wallet_refund_due_at, wallet_refund_issue
 FROM refunds
 WHERE id = $1
 `
@@ -79,12 +84,17 @@ func (q *Queries) GetRefundByID(ctx context.Context, id uuid.UUID) (Refund, erro
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.StripeRefundID,
+		&i.WalletDebitTransactionID,
+		&i.WalletRestoreTransactionID,
+		&i.WalletRefundStartedAt,
+		&i.WalletRefundDueAt,
+		&i.WalletRefundIssue,
 	)
 	return i, err
 }
 
 const listRefundsByPayment = `-- name: ListRefundsByPayment :many
-SELECT id, payment_id, event_id, amount_minor, currency, status, reason, idempotency_scope, idempotency_key, created_at, updated_at, stripe_refund_id
+SELECT id, payment_id, event_id, amount_minor, currency, status, reason, idempotency_scope, idempotency_key, created_at, updated_at, stripe_refund_id, wallet_debit_transaction_id, wallet_restore_transaction_id, wallet_refund_started_at, wallet_refund_due_at, wallet_refund_issue
 FROM refunds
 WHERE payment_id = $1
 ORDER BY created_at DESC
@@ -112,6 +122,11 @@ func (q *Queries) ListRefundsByPayment(ctx context.Context, paymentID uuid.UUID)
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.StripeRefundID,
+			&i.WalletDebitTransactionID,
+			&i.WalletRestoreTransactionID,
+			&i.WalletRefundStartedAt,
+			&i.WalletRefundDueAt,
+			&i.WalletRefundIssue,
 		); err != nil {
 			return nil, err
 		}

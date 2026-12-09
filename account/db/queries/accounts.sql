@@ -8,6 +8,9 @@ SELECT *
 FROM accounts
 WHERE id = $1;
 
+-- name: GetOwnedAccountByID :one
+SELECT * FROM accounts WHERE id=$1 AND owner_id=$2;
+
 -- name: GetAccountByOwnerAndCurrency :one
 SELECT *
 FROM accounts

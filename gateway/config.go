@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -36,10 +37,11 @@ func (d *duration) UnmarshalJSON(data []byte) error {
 }
 
 type routeConfig struct {
-	Method   string `json:"method"`
-	Path     string `json:"path"`
-	Upstream string `json:"upstream"`
-	Auth     string `json:"auth"`
+	Method              string `json:"method"`
+	Path                string `json:"path"`
+	Upstream            string `json:"upstream"`
+	Auth                string `json:"auth"`
+	PaymentServiceToken bool   `json:"payment_service_token,omitempty"`
 }
 
 type jwksConfig struct {
@@ -128,13 +130,17 @@ func (c config) validate() error {
 	}
 	seen := make(map[string]bool)
 	for _, r := range c.Routes {
-		if !supportedMethod(r.Method) || !literalPath.MatchString(r.Path) || path.Clean(r.Path) != r.Path ||
+		literal := strings.TrimSuffix(r.Path, "/{id}")
+		if !supportedMethod(r.Method) || !literalPath.MatchString(literal) || path.Clean(r.Path) != r.Path ||
 			r.Path == "/healthz" || r.Path == "/readyz" {
 			return fmt.Errorf("invalid gateway route %s %q", r.Method, r.Path)
 		}
 		key := r.Method + " " + r.Path
 		if seen[key] || c.Upstreams[r.Upstream] == "" || (r.Auth != "public" && r.Auth != "required") {
 			return fmt.Errorf("route %s must be unique and specify a configured upstream and auth mode", key)
+		}
+		if r.PaymentServiceToken && r.Auth != "required" {
+			return fmt.Errorf("route %s requires edge authentication to delegate a payment token", key)
 		}
 		seen[key] = true
 	}
