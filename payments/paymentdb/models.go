@@ -38,16 +38,19 @@ type Outbox struct {
 }
 
 type Payment struct {
-	ID               uuid.UUID   `json:"id"`
-	CustomerID       uuid.UUID   `json:"customer_id"`
-	AmountMinor      int64       `json:"amount_minor"`
-	Currency         string      `json:"currency"`
-	Status           string      `json:"status"`
-	IdempotencyScope string      `json:"idempotency_scope"`
-	IdempotencyKey   string      `json:"idempotency_key"`
-	Description      pgtype.Text `json:"description"`
-	CreatedAt        time.Time   `json:"created_at"`
-	UpdatedAt        time.Time   `json:"updated_at"`
+	ID                uuid.UUID   `json:"id"`
+	CustomerID        uuid.UUID   `json:"customer_id"`
+	AmountMinor       int64       `json:"amount_minor"`
+	Currency          string      `json:"currency"`
+	Status            string      `json:"status"`
+	IdempotencyScope  string      `json:"idempotency_scope"`
+	IdempotencyKey    string      `json:"idempotency_key"`
+	Description       pgtype.Text `json:"description"`
+	CreatedAt         time.Time   `json:"created_at"`
+	UpdatedAt         time.Time   `json:"updated_at"`
+	StripeSessionID   pgtype.Text `json:"stripe_session_id"`
+	StripeCheckoutUrl pgtype.Text `json:"stripe_checkout_url"`
+	StripeIntentID    pgtype.Text `json:"stripe_intent_id"`
 }
 
 type PaymentEvent struct {
@@ -70,4 +73,5 @@ type Refund struct {
 	IdempotencyKey   string      `json:"idempotency_key"`
 	CreatedAt        time.Time   `json:"created_at"`
 	UpdatedAt        time.Time   `json:"updated_at"`
+	StripeRefundID   pgtype.Text `json:"stripe_refund_id"`
 }

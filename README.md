@@ -1,27 +1,30 @@
-# Go Wallet Backend
+# Ledgerline Wallet
 
-This is a Go backend for a wallet. You can register a user, open wallets in different currencies, post deposits and withdrawals, transfer funds between wallets in the same currency, and read balances and transaction history. Each money movement is recorded in a double-entry ledger. A background worker publishes account and transaction events to Kafka.
-
-Deposits and withdrawals model money movement inside the ledger for local development. Processing payments through an external provider is future work. The payments module currently contains the PostgreSQL schema, generated queries, and a database smoke command.
+Ledgerline is a wallet portal and Go API. Register and sign in to manage currency wallets, send and return transfers, view balances and transaction history, pay through Stripe Checkout, request a refund, and convert between supported currencies. Wallet movements use a double-entry ledger. The account outbox publishes to Kafka, where an activity consumer records events in the accounts database.
 
 ## How the project fits together
 
-[`go.work`](go.work) connects four Go modules. [`api/main.go`](api/main.go) starts the HTTP server and the Kafka publisher in one process. Docker Compose runs the infrastructure, and `go run ./api` runs the Go process on your machine.
+[`go.work`](go.work) connects four Go modules. [`api/main.go`](api/main.go) serves the browser app and API on the same origin and starts the Kafka publisher and consumer. Docker Compose runs the infrastructure, and `go run ./api` runs the Go process on your machine.
 
 ```mermaid
 flowchart LR
-    Client --> API[Go HTTP API]
+    Client[Browser] --> API[Go HTTP API]
     API --> Users[(Users database)]
     API --> Account[Account services]
     Account --> Accounts[(Accounts database and outbox)]
     Accounts --> Publisher[Outbox publisher]
     Publisher --> Kafka[Kafka]
+    Kafka --> Consumer[Activity consumer]
+    Consumer --> Accounts
+    API --> Stripe[Stripe Checkout]
+    Stripe --> API
+    API --> Payments
     Smoke[Payments smoke command] --> Payments[(Payments database)]
 ```
 
 | Module | Responsibility | Where to start |
 | --- | --- | --- |
-| `api/` | Opens database pools, registers HTTP routes, and starts the outbox publisher. Also contains two database smoke commands. | [api/main.go](api/main.go) |
+| `api/` | Serves the dashboard, verifies JWTs, integrates Stripe and FX quotes, and runs Kafka workers. Also contains two database smoke commands. | [api/main.go](api/main.go), [frontend](api/web) |
 | `users/` | Stores users and password hashes. Its schema also defines refresh tokens for future authentication work. | [users migrations](users/db/migrations), [users queries](users/db/queries/users.sql) |
 | `account/` | Implements wallet creation, ownership checks, transaction posting, balance queries, reconciliation, and Kafka publishing. | [HTTP handlers](account/handler/http.go), [transaction service](account/transaction/service.go) |
 | `payments/` | Defines tables and queries for payments, payment events, refunds, idempotency, and a separate outbox. | [payments migrations](payments/db/migrations), [payments smoke command](api/cmd/checkpayments/main.go) |
@@ -39,13 +42,13 @@ make migrate-users-up migrate-payments-up migrate-accounts-up
 go run ./api
 ```
 
-Wait for PostgreSQL and Kafka to finish starting before applying the migrations. `go run ./api` stays in the foreground. If you prefer Make, use `make -B api`. The current `api` target shares its name with the `api/` directory, so plain `make api` can report that it is already up to date. In another terminal, check that the server responds.
+Wait for PostgreSQL and Kafka to finish starting before applying the migrations. `go run ./api` and `make api` both start the server in the foreground. In another terminal, check that the server responds.
 
 ```powershell
-Invoke-RestMethod http://localhost:8080/healthz
+Invoke-RestMethod http://localhost:8020/healthz
 ```
 
-Expect `status` to be `ok`. The API pings the users and accounts databases at startup. The health route reports that HTTP is responding and does not check downstream services on each request.
+Expect `status` to be `ok`. Open [http://localhost:8020](http://localhost:8020) in your browser. Create an account to open your first wallet, then sign in. The API pings the required databases at startup. The health route reports that HTTP is responding.
 
 If you are working without Make, run these migrations directly, then start the API.
 
@@ -60,13 +63,18 @@ go run ./api
 
 | Setting | Default or purpose |
 | --- | --- |
-| `HTTP_ADDR` | `:8080` |
+| `HTTP_ADDR` | `127.0.0.1:8020` |
+| `APP_ORIGIN` | `http://localhost:8020` by default. If `HTTP_ADDR` uses a different port, the default origin follows it. Use your HTTPS origin when running behind a TLS proxy. |
+| `JWT_SECRET` | At least 32 random bytes for a persistent signing secret. Local HTTP uses a fresh in-memory key when unset. |
+| `ENABLE_DEMO_LEDGER` | Set to `true` on local HTTP to show the demo funds action and enable simulated deposits and withdrawals. |
+| `WALLET_FX_RATES` | JSON object mapping ordered currency pairs to decimal strings. Configured pairs support wallet conversion at the entered rates. |
+| `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` | Enable Stripe payments and signed webhook processing. Use test credentials for local development. |
 | `LOG_LEVEL` | `info`. Use `debug` for more detail or `warn` and `error` for fewer messages. |
 | `LOG_FORMAT` | `json` for structured logs, or `text` for local reading. Both write to standard error. |
 | `USERS_DATABASE_URL` | `postgres://users_service:users_password@localhost:5433/users?sslmode=disable` |
 | `ACCOUNTS_DATABASE_URL` | `postgres://account_service:account_password@localhost:5433/accounts?sslmode=disable` |
 | `KAFKA_BROKERS` | `localhost:9092`, or a comma-separated list of brokers |
-| `PAYMENTS_URL` | Makefile variable for payments migrations. Defaults to `postgres://payments_service:payments_password@127.0.0.1:5433/payments?sslmode=disable`. The HTTP server uses the users and accounts databases. |
+| `PAYMENTS_DATABASE_URL` | Stripe payment storage. Defaults to `postgres://payments_service:payments_password@localhost:5433/payments?sslmode=disable`. The Makefile uses the separate variable `PAYMENTS_URL` for migrations. |
 
 [Docker Compose](docker-compose.yml) starts PostgreSQL 17 on host port `5433`, Kafka 3.9.0 on `9092`, and Redis 7 on `6379`. Redis is present in Compose and currently unused by the Go code. All three databases share the local PostgreSQL instance, with separate login roles and database ownership. The [initialization script](docker/postgres/init/001-init.sql) creates the databases and roles only when PostgreSQL starts with an empty data volume. Goose creates the application tables separately.
 
@@ -86,71 +94,107 @@ go run ./api
 
 ## HTTP API
 
-The base URL is `http://localhost:8080`. Send JSON with `Content-Type: application/json`. Account and transaction routes expect the caller's user UUID in `X-User-ID`. Registration and health are public. The caller-supplied header is a development shortcut and must be replaced with verified identity before any public deployment.
+The base URL is `http://localhost:8020`. Login returns a signed, 15-minute JWT in an HttpOnly, SameSite=Strict cookie. The cookie includes Secure when `APP_ORIGIN` uses HTTPS. HTTP clients can send the JWT as a bearer token. Send `X-Wallet-Request: 1` for registration, login, and cookie-authenticated writes. Use `Content-Type: application/json` for JSON bodies. The API checks that the identity belongs to an active user on each protected request.
 
 | Method and path | Request and result |
 | --- | --- |
 | `GET /healthz` | Returns `200` and `{"status":"ok"}`. |
-| `POST /api/users` | Takes `email`, `password` (at least 8 bytes), and optional `currency` (defaults to `INR`). Creates a user and a zero-balance `Main wallet`. Returns `201` with `id`, `email`, and `currency`. |
+| `POST /api/users` | Takes `email`, `password` (12–256 bytes), and optional `currency` (defaults to `INR`). Creates a user and a zero-balance `Main wallet`. Returns `201` with `id`, `email`, and `currency`. |
+| `POST /api/session` | Takes `email` and `password`. Sets the session cookie. |
+| `GET /api/session` and `DELETE /api/session` | Get the signed-in user's profile or clear the session cookie. |
 | `POST /api/accounts` | Takes `name`, `currency`, and optional `account_type` (defaults to `customer`). Creates a wallet for the caller and returns `201`. An owner can have one account per currency. |
 | `GET /api/accounts` | Lists the caller's accounts. Use the returned `id` as the account UUID in requests. |
 | `GET /api/accounts/{id}` | Gets an account owned by the caller. |
 | `GET /api/accounts/{id}/balance` | Returns `account_id`, `available_balance`, `pending_balance`, and `updated_at` for an owned account. |
 | `GET /api/accounts/{id}/transactions` | Lists transactions for an owned account, newest first. Optional `limit` defaults to `50` and accepts `1`–`200`. Optional `offset` defaults to `0`. |
-| `POST /api/transactions/deposit` | Takes `account_id` and the transaction fields below. Credits the caller's wallet and returns `201` with the posted transaction. |
-| `POST /api/transactions/withdraw` | Takes `account_id` and the transaction fields below. Debits the caller's wallet and returns `201` with the posted transaction. |
+| `GET /api/accounts/{id}/ledger` | Lists ledger entries for an owned account with the same pagination parameters as transaction history. |
+| `POST /api/transactions/deposit` and `POST /api/transactions/withdraw` | Local demo only. Take `account_id` and the transaction fields below. |
 | `POST /api/transactions/transfer` | Takes `from_account_id`, `to_account_id`, and the transaction fields below. The caller must own the source wallet. The destination may belong to another user. Returns `201` with the posted transaction. |
 | `GET /api/transactions/{id}` | Gets a transaction when the caller owns an account on one of its ledger entries. |
+| `POST /api/transactions/{id}/reversal` | Lets the recipient return a posted transfer if their wallet has sufficient funds. Preserves the original ledger entries. |
+| `GET /api/payments` | Lists the caller's Stripe payment and refund history and reports whether Stripe is configured. |
+| `POST /api/payments` | Takes a UUID `request_id`, `amount_minor`, and `currency`. Starts a Stripe Checkout session and returns its URL. |
+| `POST /api/payments/{id}/refund` | Requests a full refund on a captured payment owned by the caller. |
+| `POST /api/payments/{id}/cancel` | Expires an open Stripe Checkout session owned by the caller. |
+| `POST /api/webhooks/stripe` | Processes signed Stripe events for Checkout and refunds. |
+| `GET /api/fx/quote` | Accepts `base`, `quote`, and `amount_minor`. Returns the rate, converted amount, and whether it can be executed. |
+| `POST /api/fx/convert` | Accepts a UUID `request_id`, `from_account_id`, `to_account_id`, `base`, `quote`, `amount_minor`, and `converted_minor`. Posts an exchange between the caller's wallets at a configured rate. |
 
-Transaction requests require a unique `reference_id` (up to 100 characters), a positive integer `amount_minor`, and a three-letter uppercase `currency` that matches the wallets involved. They accept optional `description` and `idempotency_key`. The key defaults to `reference_id`. Use a fresh reference and key for each new operation. Repeating a completed key returns the original transaction, with `201` from the posting route. An in-progress or previously failed key can return `409`. Keys are scoped to the transaction operation across the database, so use globally unique values in local clients.
+Transfer, deposit, and withdrawal requests require a unique `reference_id` (up to 100 characters), a positive integer `amount_minor`, and a three-letter uppercase `currency` that matches the wallets involved. They accept optional `description` and `idempotency_key`. The key defaults to `reference_id`. Use new values for each operation. Repeating a completed key with matching ownership, accounts, amount, and currency returns the original transaction. Unmatched or failed keys can return `409`.
 
-The API uses JSON error responses such as `{"error":"insufficient available balance"}`. Common statuses are `400` for invalid input or a currency mismatch, `403` for a missing or invalid identity header or a denied ownership check, `404` for missing resources on read routes, `409` for conflicts, and `422` for insufficient funds.
+The API uses JSON error responses such as `{"error":"insufficient available balance"}`. Common statuses are `400` for invalid input or a currency mismatch, `401` when the session is missing or invalid, `403` for denied ownership, `404` for missing resources, `409` for conflicts, and `422` for insufficient funds.
 
 ### Walk through a transfer in PowerShell
 
-Run this with the API listening in another terminal. The script creates fresh users and references on each run and writes to the local databases. `10000` INR minor units is ₹100.00.
+Run this with the API listening in another terminal and `ENABLE_DEMO_LEDGER=true`. The script creates fresh users and references on each run and writes to the local databases. `10000` INR minor units is ₹100.00.
 
 ```powershell
-$api = 'http://localhost:8080'
+$api = 'http://localhost:8020'
 $run = [guid]::NewGuid().ToString('N')
 
-function Post-Json($path, $body, $headers = @{}) {
-    Invoke-RestMethod -Method Post -Uri "$api$path" -Headers $headers `
+function Post-Json($path, $body, $session) {
+    Invoke-RestMethod -Method Post -Uri "$api$path" -WebSession $session -Headers @{'X-Wallet-Request'='1'} `
         -ContentType 'application/json' -Body ($body | ConvertTo-Json -Compress)
 }
 
-$alice = Post-Json '/api/users' @{email="alice-$run@example.com"; password='local-demo-password'; currency='INR'}
-$bob = Post-Json '/api/users' @{email="bob-$run@example.com"; password='local-demo-password'; currency='INR'}
-$aliceHeaders = @{'X-User-ID'=[string]$alice.id}
-$bobHeaders = @{'X-User-ID'=[string]$bob.id}
+$aliceProfile = @{email="alice-$run@example.com"; password='local-demo-password'; currency='INR'}
+$bobProfile = @{email="bob-$run@example.com"; password='local-demo-password'; currency='INR'}
+$aliceSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+$bobSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+Post-Json '/api/users' $aliceProfile $aliceSession | Out-Null
+Post-Json '/api/users' $bobProfile $bobSession | Out-Null
+Post-Json '/api/session' $aliceProfile $aliceSession | Out-Null
+Post-Json '/api/session' $bobProfile $bobSession | Out-Null
 
-$aliceWallet = (Invoke-RestMethod "$api/api/accounts" -Headers $aliceHeaders)[0]
-$bobWallet = (Invoke-RestMethod "$api/api/accounts" -Headers $bobHeaders)[0]
+$aliceWallet = (Invoke-RestMethod "$api/api/accounts" -WebSession $aliceSession)[0]
+$bobWallet = (Invoke-RestMethod "$api/api/accounts" -WebSession $bobSession)[0]
 
 $deposit = Post-Json '/api/transactions/deposit' @{
     account_id=$aliceWallet.id; amount_minor=10000; currency='INR'; reference_id="deposit-$run"
-} $aliceHeaders
+} $aliceSession
 
 $transfer = Post-Json '/api/transactions/transfer' @{
     from_account_id=$aliceWallet.id; to_account_id=$bobWallet.id
     amount_minor=2500; currency='INR'; reference_id="transfer-$run"
-} $aliceHeaders
+} $aliceSession
 
 $withdrawal = Post-Json '/api/transactions/withdraw' @{
     account_id=$bobWallet.id; amount_minor=500; currency='INR'; reference_id="withdraw-$run"
-} $bobHeaders
+} $bobSession
 
-Invoke-RestMethod "$api/api/accounts/$($aliceWallet.id)/balance" -Headers $aliceHeaders
-Invoke-RestMethod "$api/api/accounts/$($bobWallet.id)/balance" -Headers $bobHeaders
-Invoke-RestMethod "$api/api/accounts/$($aliceWallet.id)/transactions?limit=10" -Headers $aliceHeaders
-Invoke-RestMethod "$api/api/transactions/$($transfer.id)" -Headers $bobHeaders
+Invoke-RestMethod "$api/api/accounts/$($aliceWallet.id)/balance" -WebSession $aliceSession
+Invoke-RestMethod "$api/api/accounts/$($bobWallet.id)/balance" -WebSession $bobSession
+Invoke-RestMethod "$api/api/accounts/$($aliceWallet.id)/transactions?limit=10" -WebSession $aliceSession
+Invoke-RestMethod "$api/api/transactions/$($transfer.id)" -WebSession $bobSession
 ```
 
 Alice should have `7500` (₹75.00), and Bob should have `2000` (₹20.00). Alice's history shows her deposit and transfer. Bob can retrieve the transfer because his wallet was credited.
 
+### Test Stripe Checkout and refunds
+
+1. Apply the payments migrations and get a Stripe test-mode secret key. Keep it in the server environment as `STRIPE_SECRET_KEY`.
+2. In a separate terminal, run `stripe listen --events checkout.session.completed,checkout.session.async_payment_succeeded,checkout.session.expired,refund.created,refund.updated,refund.failed --forward-to http://localhost:8020/api/webhooks/stripe`. Set its signing secret in the server terminal as `STRIPE_WEBHOOK_SECRET`, then start the API.
+3. Sign in, open **Payments**, and enter a test amount. Complete Stripe Checkout with a [Stripe test card](https://docs.stripe.com/testing). Back in the portal, refresh until the signed webhook updates the payment to **Captured**.
+4. Request a full refund from the captured payment and refresh the list to check its status.
+5. For cancellation, return from a second checkout before paying and choose **Cancel** beside the pending payment. [Stripe Checkout cancellation](https://docs.stripe.com/api/checkout/sessions/expire)
+
+Stripe Checkout payments stay separate from wallet balances. The checkout return URL only opens the payments screen. The payment record changes to captured after the API receives a signed Stripe event with the matching payment, amount, and currency. Local payments require test credentials. Live credentials require an HTTPS app origin. [Stripe Checkout](https://docs.stripe.com/api/checkout/sessions/create) · [Webhooks](https://docs.stripe.com/webhooks/signature) · [Refunds](https://docs.stripe.com/api/refunds/create)
+
+### Test an exchange
+
+For a local INR-to-USD wallet conversion, set an explicit test rate and start the API in demo mode.
+
+```powershell
+$env:WALLET_FX_RATES = '{"INR/USD":"0.012"}'
+$env:ENABLE_DEMO_LEDGER = 'true'
+go run ./api
+```
+
+Open INR and USD wallets, add INR demo funds, then enter INR 25.00 on the **Exchange** screen and get a quote. Confirm the conversion to debit INR 25.00 and credit USD 0.30. Each currency has a balanced pair of entries in the same PostgreSQL transaction. Without a configured rate for the pair, the converter displays a dated reference estimate. The app supports INR, USD, EUR, and GBP. [Frankfurter exchange-rate API](https://frankfurter.dev/)
+
 ## How the ledger works
 
-Money is stored as integer minor units (`BIGINT` in PostgreSQL and `int64` in Go). A debit reduces a wallet's balance and a credit increases it. Each posted movement writes two equal entries in one currency.
+Money is stored as integer minor units (`BIGINT` in PostgreSQL and `int64` in Go). A debit reduces a wallet's balance and a credit increases it. Each movement writes a debit and credit of the same amount in one currency. An exchange writes a pair in each of its two currencies.
 
 | Movement | Debited account | Credited account |
 | --- | --- | --- |
@@ -181,7 +225,7 @@ The outbox is a PostgreSQL table that queues events in the same commit as the as
 | `balance.updated` | The stored available balance changed, with one event for each side of a posted movement. |
 | `transaction.failed` | Posting rolled back and the separate failure record was written. |
 
-On delivery errors, the worker records the error and schedules a retry with exponential backoff. A send that succeeds before the database records it as published can be repeated. A consumer can use the stable `event_id` to deduplicate deliveries. This repository includes the account producer. The payments outbox is populated by the payments smoke command and has no running publisher.
+On delivery errors, the worker records the error and schedules a retry with exponential backoff. A send that succeeds before the database records it as published can be repeated. The Kafka consumer group `wallet-activity-v1` stores events in `accounts.consumed_wallet_events`, deduplicates by `event_id`, and commits each Kafka offset after the database write. The separate payments outbox is currently populated by the payments smoke command. Checkout and refunds advance through Stripe webhooks.
 
 ## Development and verification
 
@@ -210,13 +254,12 @@ $env:ACCOUNTS_DATABASE_URL = 'postgres://account_service:account_password@127.0.
 go test -count=1 -v ./account/...
 ```
 
-The integration tests write sample rows to the configured database. They check wallet creation, transfers, insufficient funds, idempotent replay, currency mismatch, concurrent transfers, immutable entries, rejection of unbalanced postings, and balance reconciliation. They skip if `ACCOUNTS_DATABASE_URL` is unset or the database cannot be reached, so check the output for `SKIP` when verifying database coverage.
+The integration tests write sample rows to the configured database. They check wallet creation, transfers, insufficient funds, idempotent replay, currency mismatch, concurrent transfers, immutable entries, rejection of unbalanced postings, and balance reconciliation. They skip if `ACCOUNTS_DATABASE_URL` is unset or the database cannot be reached, so check the output for `SKIP` when verifying database coverage. Set `PAYMENTS_DATABASE_URL` and run `go test -v ./api -run TestStripeCheckoutAndRefundWithDatabase` to exercise the payments database with a simulated Stripe gateway.
 
 ## Current limits
 
-- Registration uses plain SHA-256 for password hashing and the protected routes rely on a caller-supplied identity header. Password hashing designed for credentials and verified authentication are pending. The refresh-token schema exists, while login and token issuance remain to be implemented.
-- Transaction idempotency currently looks up a shared key without comparing the stored request fingerprint on replay. The service stores an expiry timestamp, but the replay lookup does not enforce expiry.
-- Wallet entries post immediately. Reversals, pending-balance authorization and capture, and currency conversion are outside the current API.
-- Payments and refunds have tables and queries. Provider integration, payment and refund HTTP handlers, and Kafka consumers are future work.
+- Passwords use salted PBKDF2-SHA256. Successful logins upgrade old SHA-256 password hashes. Sessions have a 15-minute lifetime and require signing in again after expiry.
+- Wallet entries post immediately. Pending-balance authorizations and bank payouts are future work.
+- Stripe refunds are full refunds. A transfer reversal is a separate ledger credit and debit initiated by the original recipient. The recipient needs enough funds at the time of reversal.
 
 See [PROGRESS.md](PROGRESS.md) for the implementation checklist and planned work.

@@ -21,6 +21,8 @@ type Querier interface {
 	CreateOutboxEvent(ctx context.Context, arg CreateOutboxEventParams) (Outbox, error)
 	CreateTransaction(ctx context.Context, arg CreateTransactionParams) (Transaction, error)
 	DeleteExpiredIdempotencyKeys(ctx context.Context) error
+	EnsureAccountBalance(ctx context.Context, accountID uuid.UUID) error
+	EnsurePlatformAccount(ctx context.Context, arg EnsurePlatformAccountParams) (Account, error)
 	FailIdempotencyKey(ctx context.Context, arg FailIdempotencyKeyParams) error
 	FailTransaction(ctx context.Context, id uuid.UUID) error
 	GetAccountBalance(ctx context.Context, accountID uuid.UUID) (AccountBalance, error)
@@ -38,6 +40,7 @@ type Querier interface {
 	LockAccountBalance(ctx context.Context, accountID uuid.UUID) (AccountBalance, error)
 	MarkOutboxFailed(ctx context.Context, arg MarkOutboxFailedParams) error
 	MarkOutboxPublished(ctx context.Context, id uuid.UUID) error
+	MarkTransferReversed(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	PostTransaction(ctx context.Context, id uuid.UUID) error
 	UpdateAccountBalance(ctx context.Context, arg UpdateAccountBalanceParams) error
 	UpdateAccountStatus(ctx context.Context, arg UpdateAccountStatusParams) error

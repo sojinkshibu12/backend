@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -16,6 +17,13 @@ import (
 	"github.com/sojinkshibu/go-backend/account/logging"
 	transactionservice "github.com/sojinkshibu/go-backend/account/transaction"
 )
+
+type verifiedUserKey struct{}
+
+// WithVerifiedUser carries the authenticated identity from the API middleware.
+func WithVerifiedUser(r *http.Request, id uuid.UUID) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), verifiedUserKey{}, id))
+}
 
 type Services struct {
 	Accounts     *accountservice.Service
@@ -53,11 +61,60 @@ func NewWithPrefix(prefix string, s Services) http.Handler {
 	mux.HandleFunc("GET "+prefix+"/accounts/{id}", s.getAccount)
 	mux.HandleFunc("GET "+prefix+"/accounts/{id}/balance", s.getBalance)
 	mux.HandleFunc("GET "+prefix+"/accounts/{id}/transactions", s.listTransactions)
+	mux.HandleFunc("GET "+prefix+"/accounts/{id}/ledger", s.listLedger)
 	mux.HandleFunc("POST "+prefix+"/transactions/transfer", s.transfer)
 	mux.HandleFunc("POST "+prefix+"/transactions/deposit", s.deposit)
 	mux.HandleFunc("POST "+prefix+"/transactions/withdraw", s.withdraw)
 	mux.HandleFunc("GET "+prefix+"/transactions/{id}", s.getTransaction)
+	mux.HandleFunc("POST "+prefix+"/transactions/{id}/reversal", s.reverseTransfer)
 	return authenticate(mux)
+}
+
+func (s Services) listLedger(w http.ResponseWriter, r *http.Request) {
+	userID, err := userFromRequest(r)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, r, accountservice.ErrValidation)
+		return
+	}
+	if _, err := s.Accounts.GetByID(r.Context(), id, userID); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	limit, offset, err := pagination(r)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	entries, err := s.Ledger.ListByAccount(r.Context(), id, limit, offset)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, entries)
+}
+
+func (s Services) reverseTransfer(w http.ResponseWriter, r *http.Request) {
+	userID, err := userFromRequest(r)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, r, transactionservice.ErrValidation)
+		return
+	}
+	reversal, err := s.Transactions.ReverseTransfer(r.Context(), id, userID)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, reversal)
 }
 
 func (s Services) createAccount(w http.ResponseWriter, r *http.Request) {
@@ -274,6 +331,9 @@ func authenticate(next http.Handler) http.Handler {
 }
 
 func userFromRequest(r *http.Request) (uuid.UUID, error) {
+	if id, ok := r.Context().Value(verifiedUserKey{}).(uuid.UUID); ok {
+		return id, nil
+	}
 	userID, err := uuid.Parse(r.Header.Get("X-User-ID"))
 	if err != nil {
 		return uuid.Nil, errors.New("unauthorized: missing or invalid X-User-ID")

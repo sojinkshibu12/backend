@@ -24,15 +24,15 @@ import (
 const idempotencyScope = "transaction"
 
 var (
-	ErrValidation         = errors.New("invalid transaction request")
-	ErrNotFound           = errors.New("transaction not found")
-	ErrDuplicate          = errors.New("duplicate idempotency key")
-	ErrInProgress         = errors.New("transaction with this key is already in progress")
-	ErrAccountNotFound    = errors.New("account not found")
-	ErrForbidden          = errors.New("account does not belong to the authenticated user")
-	ErrAccountNotActive   = errors.New("account is not active")
-	ErrCurrencyMismatch   = errors.New("account currency does not match transaction currency")
-	ErrInsufficientFunds  = errors.New("insufficient available balance")
+	ErrValidation        = errors.New("invalid transaction request")
+	ErrNotFound          = errors.New("transaction not found")
+	ErrDuplicate         = errors.New("duplicate idempotency key")
+	ErrInProgress        = errors.New("transaction with this key is already in progress")
+	ErrAccountNotFound   = errors.New("account not found")
+	ErrForbidden         = errors.New("account does not belong to the authenticated user")
+	ErrAccountNotActive  = errors.New("account is not active")
+	ErrCurrencyMismatch  = errors.New("account currency does not match transaction currency")
+	ErrInsufficientFunds = errors.New("insufficient available balance")
 )
 
 var currencyPattern = regexp.MustCompile(`^[A-Z]{3}$`)
@@ -49,15 +49,45 @@ func New(q accountdb.Querier, tx repository.Transactor) *Service {
 // Input describes one financial operation. AccountID is the customer account:
 // sender for withdrawals/transfers, receiver for deposits.
 type Input struct {
-	ReferenceID          string
-	IdempotencyKey       string
-	Type                 string // deposit | withdrawal | transfer
-	Currency             string
-	AmountMinor          int64
-	Description          string
-	AccountID            uuid.UUID
+	ReferenceID           string
+	IdempotencyKey        string
+	Type                  string // deposit | withdrawal | transfer
+	Currency              string
+	AmountMinor           int64
+	Description           string
+	AccountID             uuid.UUID
 	CounterpartyAccountID uuid.UUID // destination for transfers
-	OwnerID              uuid.UUID // authenticated user
+	OwnerID               uuid.UUID // authenticated user
+	reverses              uuid.UUID
+}
+
+// ReverseTransfer posts a compensating entry at the recipient's request.
+func (s *Service) ReverseTransfer(ctx context.Context, id, owner uuid.UUID) (accountdb.Transaction, error) {
+	original, err := s.Get(ctx, id)
+	if err != nil {
+		return accountdb.Transaction{}, err
+	}
+	if original.TransactionType != "transfer" || (original.Status != "posted" && original.Status != "reversed") {
+		return accountdb.Transaction{}, ErrValidation
+	}
+	entries, err := s.q.ListLedgerEntriesByTransaction(ctx, id)
+	if err != nil {
+		return accountdb.Transaction{}, err
+	}
+	if len(entries) != 2 {
+		return accountdb.Transaction{}, ErrValidation
+	}
+	input := Input{ReferenceID: "reversal:" + id.String(), Type: "reversal", Currency: original.Currency,
+		AmountMinor: original.AmountMinor, OwnerID: owner, reverses: id, Description: "Reversal of " + id.String()}
+	for _, entry := range entries {
+		switch entry.EntryType {
+		case "credit":
+			input.AccountID = entry.AccountID
+		case "debit":
+			input.CounterpartyAccountID = entry.AccountID
+		}
+	}
+	return s.Post(ctx, input)
 }
 
 // Post validates, locks, posts and records a transaction atomically.
@@ -70,12 +100,17 @@ func (s *Service) Post(ctx context.Context, in Input) (accountdb.Transaction, er
 	if key == "" {
 		key = in.ReferenceID
 	}
+	hash := fmt.Sprintf("%s:%s:%d:%s:%s:%s", in.Type, in.Currency, in.AmountMinor,
+		in.OwnerID, in.AccountID, in.CounterpartyAccountID)
 
 	// Fast path: an already completed key returns the original result.
 	existing, err := s.q.GetIdempotencyKey(ctx, accountdb.GetIdempotencyKeyParams{
 		Scope: idempotencyScope, Key: key,
 	})
 	if err == nil {
+		if existing.RequestHash != hash {
+			return accountdb.Transaction{}, ErrDuplicate
+		}
 		if existing.Status == "completed" {
 			original, err := s.q.GetTransactionByIdempotency(ctx, accountdb.GetTransactionByIdempotencyParams{
 				IdempotencyScope: idempotencyScope, IdempotencyKey: key,
@@ -103,7 +138,7 @@ func (s *Service) Post(ctx context.Context, in Input) (accountdb.Transaction, er
 		_, err := q.CreateIdempotencyKey(ctx, accountdb.CreateIdempotencyKeyParams{
 			Scope:       idempotencyScope,
 			Key:         key,
-			RequestHash: fmt.Sprintf("%s:%s:%d", in.Type, in.Currency, in.AmountMinor),
+			RequestHash: hash,
 			ExpiresAt:   time.Now().Add(24 * time.Hour),
 		})
 		if err != nil {
@@ -119,17 +154,9 @@ func (s *Service) Post(ctx context.Context, in Input) (accountdb.Transaction, er
 		}
 
 		// Lock rows in a deterministic order so concurrent transfers cannot deadlock.
-		ids := []uuid.UUID{debitID, creditID}
-		sort.Slice(ids, func(i, j int) bool {
-			return bytes.Compare(ids[i][:], ids[j][:]) < 0
-		})
-		balances := make(map[uuid.UUID]accountdb.AccountBalance, 2)
-		for _, id := range ids {
-			balance, err := q.LockAccountBalance(ctx, id)
-			if err != nil {
-				return err
-			}
-			balances[id] = balance
+		balances, err := lockBalances(ctx, q, debitID, creditID)
+		if err != nil {
+			return err
 		}
 		debitAccount, err := q.GetAccountByID(ctx, debitID)
 		if err != nil {
@@ -228,7 +255,9 @@ func (s *Service) Post(ctx context.Context, in Input) (accountdb.Transaction, er
 			return accountdb.Transaction{}, ErrDuplicate
 		}
 		// The posting transaction rolled back; failure must be recorded separately.
-		s.recordFailure(ctx, in, key, err)
+		if in.reverses == uuid.Nil {
+			s.recordFailure(ctx, in, key, hash, err)
+		}
 		return accountdb.Transaction{}, err
 	}
 	return result, nil
@@ -253,7 +282,7 @@ func (s *Service) resolveAccounts(ctx context.Context, q accountdb.Querier, in I
 	}
 
 	switch in.Type {
-	case "transfer":
+	case "transfer", "reversal":
 		to, err := q.GetAccountByID(ctx, in.CounterpartyAccountID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -269,6 +298,14 @@ func (s *Service) resolveAccounts(ctx context.Context, q accountdb.Querier, in I
 		}
 		if to.Currency != in.Currency {
 			return uuid.Nil, uuid.Nil, ErrCurrencyMismatch
+		}
+		if in.Type == "reversal" {
+			if _, err := q.MarkTransferReversed(ctx, in.reverses); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return uuid.Nil, uuid.Nil, ErrDuplicate
+				}
+				return uuid.Nil, uuid.Nil, err
+			}
 		}
 		return primary.ID, to.ID, nil
 
@@ -303,34 +340,36 @@ func platformAccount(ctx context.Context, q accountdb.Querier, currency, account
 		return accountdb.Account{}, err
 	}
 
-	account, err = q.CreateAccount(ctx, accountdb.CreateAccountParams{
+	account, err = q.EnsurePlatformAccount(ctx, accountdb.EnsurePlatformAccountParams{
 		AccountNumber: strings.ReplaceAll(uuid.NewString(), "-", ""),
 		Name:          "Platform " + accountType + " " + currency,
 		Currency:      currency,
 		AccountType:   accountType,
-		Status:        "active",
-		AllowNegative: true,
 	})
 	if err != nil {
-		if !isUniqueViolation(err) {
-			return accountdb.Account{}, err
-		}
-		account, err = q.GetPlatformAccount(ctx, accountdb.GetPlatformAccountParams{
-			Currency: currency, AccountType: accountType,
-		})
-		if err != nil {
-			return accountdb.Account{}, err
-		}
+		return accountdb.Account{}, err
 	}
-	if _, err := q.CreateAccountBalance(ctx, account.ID); err != nil && !isUniqueViolation(err) {
+	if err := q.EnsureAccountBalance(ctx, account.ID); err != nil {
 		return accountdb.Account{}, err
 	}
 	return account, nil
 }
 
-func (s *Service) recordFailure(ctx context.Context, in Input, key string, cause error) {
+func lockBalances(ctx context.Context, q accountdb.Querier, ids ...uuid.UUID) (map[uuid.UUID]accountdb.AccountBalance, error) {
+	sort.Slice(ids, func(i, j int) bool { return bytes.Compare(ids[i][:], ids[j][:]) < 0 })
+	balances := make(map[uuid.UUID]accountdb.AccountBalance, len(ids))
+	for _, id := range ids {
+		balance, err := q.LockAccountBalance(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		balances[id] = balance
+	}
+	return balances, nil
+}
+
+func (s *Service) recordFailure(ctx context.Context, in Input, key, requestHash string, cause error) {
 	_ = s.tx.WithTx(ctx, func(q accountdb.Querier) error {
-		requestHash := fmt.Sprintf("%s:%s:%d", in.Type, in.Currency, in.AmountMinor)
 		_, err := q.CreateIdempotencyKey(ctx, accountdb.CreateIdempotencyKeyParams{
 			Scope: idempotencyScope, Key: key,
 			RequestHash: requestHash, ExpiresAt: time.Now().Add(24 * time.Hour),
@@ -372,10 +411,15 @@ func validate(in Input) error {
 	if in.AmountMinor <= 0 || !currencyPattern.MatchString(in.Currency) {
 		return ErrValidation
 	}
-	if in.Type != "deposit" && in.Type != "withdrawal" && in.Type != "transfer" {
+	if in.Type != "deposit" && in.Type != "withdrawal" && in.Type != "transfer" && (in.Type != "reversal" || in.reverses == uuid.Nil) {
 		return ErrValidation
 	}
-	if in.ReferenceID == "" {
+	if in.ReferenceID == "" || len(in.ReferenceID) > 100 || len(in.IdempotencyKey) > 128 ||
+		(in.Type == "transfer" && in.AccountID == in.CounterpartyAccountID) {
+		return ErrValidation
+	}
+	if in.reverses == uuid.Nil && (strings.HasPrefix(in.ReferenceID, "reversal:") ||
+		strings.HasPrefix(in.ReferenceID, "exchange:") || strings.HasPrefix(in.IdempotencyKey, "reversal:")) {
 		return ErrValidation
 	}
 	return nil

@@ -33,3 +33,9 @@ WHERE id = $1;
 UPDATE transactions
 SET status = 'failed'
 WHERE id = $1;
+
+-- name: MarkTransferReversed :one
+UPDATE transactions
+SET status = 'reversed'
+WHERE id = $1 AND status = 'posted' AND transaction_type = 'transfer'
+RETURNING id;

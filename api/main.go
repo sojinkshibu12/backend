@@ -2,12 +2,13 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"regexp"
@@ -15,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	accountservice "github.com/sojinkshibu/go-backend/account/account"
@@ -57,7 +59,7 @@ func run(logger *slog.Logger) int {
 	usersURL := env("USERS_DATABASE_URL", "postgres://users_service:users_password@localhost:5433/users?sslmode=disable")
 	accountsURL := env("ACCOUNTS_DATABASE_URL", "postgres://account_service:account_password@localhost:5433/accounts?sslmode=disable")
 	brokers := strings.Split(env("KAFKA_BROKERS", "localhost:9092"), ",")
-	addr := env("HTTP_ADDR", ":8080")
+	addr := env("HTTP_ADDR", "127.0.0.1:8020")
 
 	usersPool, err := pgxpool.New(ctx, usersURL)
 	if err != nil {
@@ -82,6 +84,33 @@ func run(logger *slog.Logger) int {
 	}
 	logger.Debug("database pools ready")
 
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		logger.Error("HTTP_ADDR must have a host and port")
+		return 1
+	}
+	origin, err := url.Parse(env("APP_ORIGIN", "http://"+net.JoinHostPort("localhost", port)))
+	if err != nil || !validOrigin(origin) {
+		logger.Error("APP_ORIGIN must be HTTPS or a loopback HTTP origin")
+		return 1
+	}
+	if origin.Scheme == "http" && !loopbackHost(host) {
+		logger.Error("HTTP_ADDR must use a loopback host when APP_ORIGIN uses HTTP")
+		return 1
+	}
+	key := []byte(os.Getenv("JWT_SECRET"))
+	if len(key) == 0 && origin.Scheme == "http" {
+		key = make([]byte, 32)
+		rand.Read(key)
+	}
+	if len(key) < 32 {
+		logger.Error("JWT_SECRET must contain at least 32 bytes")
+		return 1
+	}
+	auth := sessions{key: key, users: userdb.New(usersPool), secure: origin.Scheme == "https",
+		authWork: make(chan struct{}, 4), attempts: &passwordAttempts{}}
+	demoLedger := os.Getenv("ENABLE_DEMO_LEDGER") == "true" && origin.Scheme == "http"
+
 	accountStore := accountrepo.New(accountsPool)
 	queries := accountStore.Queries()
 	accounts := accountservice.New(queries, accountStore)
@@ -93,13 +122,58 @@ func run(logger *slog.Logger) int {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	mux.HandleFunc("POST /api/users", registerUser(usersPool, accounts))
-	mux.Handle("/api/", handler.NewWithPrefix("/api", handler.Services{
+	mux.HandleFunc("POST /api/users", auth.limitPasswordWork(registerUser(usersPool, accounts)))
+	mux.HandleFunc("POST /api/session", auth.limitPasswordWork(auth.login))
+	mux.HandleFunc("GET /api/session", auth.protect(func(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+		user, err := auth.users.GetUserByID(r.Context(), id)
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Session is temporarily unavailable."})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": id, "email": user.Email, "demo_ledger": demoLedger})
+	}))
+	mux.HandleFunc("DELETE /api/session", auth.protect(func(w http.ResponseWriter, _ *http.Request, _ uuid.UUID) {
+		auth.setCookie(w, "", -1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	wallet := handler.NewWithPrefix("/api", handler.Services{
 		Accounts:     accounts,
 		Transactions: transactions,
 		Balances:     balances,
 		Ledger:       ledger,
+	})
+	mux.Handle("/api/", auth.protect(func(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+		r.Header.Del("X-User-ID")
+		r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+		accountRequest := handler.WithVerifiedUser(r, id)
+		wallet.ServeHTTP(w, accountRequest)
+		r.Pattern = accountRequest.Pattern
 	}))
+	if !demoLedger {
+		for _, path := range []string{"/api/transactions/deposit", "/api/transactions/withdraw"} {
+			mux.HandleFunc("POST "+path, auth.protect(func(w http.ResponseWriter, _ *http.Request, _ uuid.UUID) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "Manual ledger funding and withdrawal are only available in local demo mode."})
+			}))
+		}
+	}
+	fx, err := newFXMarket(os.Getenv("WALLET_FX_RATES"), transactions)
+	if err != nil {
+		logger.Error("currency conversion configuration failed", "error", err)
+		return 1
+	}
+	mux.HandleFunc("GET /api/fx/quote", auth.protect(fx.quote))
+	mux.HandleFunc("POST /api/fx/convert", auth.protect(fx.convert))
+	frontend := webApp()
+	for _, path := range []string{"/{$}", "/app.js", "/style.css"} {
+		mux.Handle("GET "+path, frontend)
+	}
+
+	closePayments, err := configurePayments(ctx, mux, auth, origin)
+	if err != nil {
+		logger.Error("payments configuration failed", "error", err)
+		return 1
+	}
+	defer closePayments()
 
 	standardTopics := []string{
 		"account.created", "transaction.initiated", "transaction.posted",
@@ -110,6 +184,7 @@ func run(logger *slog.Logger) int {
 	}
 
 	events := publisher.New(accountStore, brokers)
+	go consumeWalletEvents(ctx, accountsPool, brokers, standardTopics, logger)
 	go func() {
 		if err := events.Run(ctx); err != nil {
 			logger.Error("outbox publisher stopped with an error", "error", err)
@@ -121,6 +196,8 @@ func run(logger *slog.Logger) int {
 		Handler:           logging.LogRequests(logger, mux),
 		ErrorLog:          slog.NewLogLogger(logger.With("component", "http").Handler(), slog.LevelError),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
 	}
 	serverErrors := make(chan error, 1)
 	go func() { serverErrors <- server.ListenAndServe() }()
@@ -152,11 +229,11 @@ func run(logger *slog.Logger) int {
 func registerUser(usersPool *pgxpool.Pool, accounts *accountservice.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req registerRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		if !walletJSON(w, r, &req) {
 			return
 		}
-		if !emailPattern.MatchString(req.Email) || len(req.Password) < 8 {
+		req.Email = strings.TrimSpace(req.Email)
+		if len(req.Email) > 320 || !emailPattern.MatchString(req.Email) || len(req.Password) < 12 || len(req.Password) > 256 {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid email or password"})
 			return
 		}
@@ -168,11 +245,9 @@ func registerUser(usersPool *pgxpool.Pool, accounts *accountservice.Service) htt
 			return
 		}
 
-		// TODO: replace with bcrypt/argon2id before production use.
-		sum := sha256.Sum256([]byte(req.Password))
 		userQueries := userdb.New(usersPool)
 		user, err := userQueries.CreateUser(r.Context(), userdb.CreateUserParams{
-			Email: req.Email, PasswordHash: hex.EncodeToString(sum[:]),
+			Email: req.Email, PasswordHash: passwordHash(req.Password),
 		})
 		if err != nil {
 			var pgErr *pgconn.PgError

@@ -31,6 +31,14 @@ type AccountBalance struct {
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 
+type ConsumedWalletEvent struct {
+	EventID     uuid.UUID `json:"event_id"`
+	Topic       string    `json:"topic"`
+	AggregateID uuid.UUID `json:"aggregate_id"`
+	Payload     []byte    `json:"payload"`
+	ReceivedAt  time.Time `json:"received_at"`
+}
+
 type IdempotencyKey struct {
 	ID          uuid.UUID  `json:"id"`
 	Scope       string     `json:"scope"`

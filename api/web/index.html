@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#161e18">
+  <title>Ledgerline Wallet</title>
+  <meta name="description" content="Manage your wallet, send transfers, pay, and convert currencies.">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="gate" id="gate" hidden>
+    <section class="gate-form">
+      <a class="brand" href="/" aria-label="Ledgerline home"><span class="brand-mark" aria-hidden="true"></span>Ledgerline</a>
+      <div class="gate-content">
+        <p class="eyebrow">Your wallet</p>
+        <h1 id="gate-title">Welcome back.</h1>
+        <p id="gate-subtitle" class="muted">Sign in to manage your wallets and payments.</p>
+        <div class="segmented" aria-label="Account access">
+          <button type="button" class="mode active" data-mode="login" aria-pressed="true">Sign in</button>
+          <button type="button" class="mode" data-mode="register" aria-pressed="false">Create account</button>
+        </div>
+        <form id="auth-form">
+          <label>Email address<input name="email" type="email" autocomplete="email" maxlength="320" placeholder="you@example.com" required></label>
+          <label>Password<input name="password" type="password" autocomplete="current-password" maxlength="256" placeholder="Your password" required></label>
+          <label id="start-currency" hidden>Wallet currency<select name="currency"><option>INR</option><option>USD</option><option>EUR</option><option>GBP</option></select></label>
+          <p class="notice" id="auth-status" role="status"></p>
+          <button class="button primary wide" type="submit" id="auth-submit">Sign in</button>
+        </form>
+      </div>
+      <p class="gate-footer muted">Ledgerline wallet portal</p>
+    </section>
+    <aside class="gate-visual" aria-label="Wallet features">
+      <div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><div class="orbit orbit-three"></div>
+      <div class="visual-copy">
+        <p class="eyebrow accent">Wallet · Payments · Exchange</p>
+        <h2>Money in<br>motion.</h2>
+        <p>Manage wallets in multiple currencies, follow every transfer, and pay with Stripe Checkout.</p>
+      </div>
+      <div class="visual-card" aria-hidden="true"><span class="brand-mark"></span><div><strong>Wallet activity</strong><small>Transfers and payments in one place</small></div><span class="visual-chip">◎</span></div>
+    </aside>
+  </main>
+
+  <div class="shell" id="shell" hidden>
+    <aside class="sidebar">
+      <a href="/" class="brand"><span class="brand-mark" aria-hidden="true"></span>Ledgerline</a>
+      <nav aria-label="Main navigation" class="nav">
+        <button type="button" data-screen="overview" aria-current="page"><span aria-hidden="true">▦</span>Overview</button>
+        <button type="button" data-screen="payments"><span aria-hidden="true">▤</span>Payments</button>
+        <button type="button" data-screen="exchange"><span aria-hidden="true">⇄</span>Exchange</button>
+      </nav>
+      <div class="profile">
+        <div class="avatar" aria-hidden="true" id="avatar"></div>
+        <div class="profile-copy"><strong id="profile-email"></strong><button type="button" class="link" id="logout">Sign out</button></div>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <div class="topline"><span>Personal workspace</span><span class="session-label">● &nbsp; Signed in</span></div>
+      <p class="notice global-notice" id="app-status" role="status"></p>
+      <section id="overview" aria-labelledby="overview-title">
+        <header class="page-title">
+          <div><p class="eyebrow">Your money</p><h1 id="overview-title">Overview</h1><p>Manage your balances and track wallet activity.</p></div>
+          <button type="button" id="new-wallet" class="button secondary">Add wallet</button>
+        </header>
+        <div class="balance-card">
+          <div class="balance-main">
+            <div class="balance-label"><span>Available balance</span><label class="visually-hidden" for="wallet-select">Select wallet</label><select id="wallet-select"></select></div>
+            <strong id="balance">—</strong><p id="wallet-name"></p>
+            <div class="action-row">
+              <button type="button" class="button primary" id="send-money">Send money</button>
+              <button type="button" class="button inverse" id="copy-wallet">Copy wallet ID</button>
+              <button type="button" class="button inverse" id="demo-funds" hidden>Demo funds</button>
+            </div>
+          </div>
+          <div class="balance-art" aria-hidden="true"><i></i><i></i><i></i></div>
+        </div>
+        <div class="panel activity">
+          <div class="panel-heading"><div><h2>Recent activity</h2><p>Latest entries for the selected wallet.</p></div><button class="button secondary small" type="button" id="refresh-wallet">Refresh</button></div>
+          <div class="table-scroll"><table><thead><tr><th scope="col">Transaction</th><th scope="col">Date</th><th scope="col">Amount</th><th scope="col">Status</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead><tbody id="activity-rows"></tbody></table></div>
+          <p class="empty" id="activity-empty" hidden>No activity for this wallet yet.</p>
+        </div>
+      </section>
+
+      <section id="payments" aria-labelledby="payments-title" hidden>
+        <header class="page-title"><div><p class="eyebrow">Stripe Checkout</p><h1 id="payments-title">Payments</h1><p>Make a payment or request a full refund.</p></div><button type="button" class="button secondary" id="refresh-payments">Refresh</button></header>
+        <div class="panel payment-form-panel">
+          <h2>Make a payment</h2><p>Card details are entered on Stripe’s checkout page. Payments are separate from wallet balances.</p>
+          <form id="payment-form" class="inline-form">
+            <label>Amount<input name="amount" inputmode="decimal" placeholder="0.00" required></label>
+            <label>Currency<select name="currency"><option>INR</option><option>USD</option><option>EUR</option><option>GBP</option></select></label>
+            <button type="submit" class="button primary">Continue to Stripe</button>
+          </form>
+          <p class="notice" id="payment-notice" role="status"></p>
+        </div>
+        <div class="panel activity">
+          <div class="panel-heading"><div><h2>Payment history</h2><p>Payment and refund statuses are confirmed by Stripe.</p></div></div>
+          <div class="table-scroll"><table><thead><tr><th scope="col">Payment</th><th scope="col">Date</th><th scope="col">Amount</th><th scope="col">Status</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead><tbody id="payment-rows"></tbody></table></div>
+          <p class="empty" id="payment-empty" hidden>No payments yet.</p>
+        </div>
+      </section>
+
+      <section id="exchange" aria-labelledby="exchange-title" hidden>
+        <header class="page-title"><div><p class="eyebrow">Multi-currency wallets</p><h1 id="exchange-title">Exchange</h1><p>Check a rate and convert between wallets when a wallet rate is available.</p></div></header>
+        <div class="panel exchange-panel">
+          <h2>Currency converter</h2>
+          <form id="quote-form" class="quote-form">
+            <label>Amount<input name="amount" inputmode="decimal" placeholder="0.00" required></label>
+            <label>From<select name="base"><option>INR</option><option>USD</option><option>EUR</option><option>GBP</option></select></label>
+            <label>To<select name="quote"><option>USD</option><option>INR</option><option>EUR</option><option>GBP</option></select></label>
+            <button class="button secondary" type="submit">Get quote</button>
+          </form>
+          <div id="quote-result" class="quote-result" hidden>
+            <span class="eyebrow">You receive</span><strong id="quote-amount"></strong><p id="quote-rate"></p>
+            <button class="button primary" type="button" id="convert-wallet" hidden>Convert wallet balance</button>
+          </div>
+          <p class="notice" id="exchange-notice" role="status"></p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="action-dialog">
+    <div class="dialog-heading"><h2 id="dialog-title"></h2><button type="button" class="close" id="close-dialog" aria-label="Close">×</button></div>
+    <p id="dialog-detail" class="muted"></p>
+    <form id="action-form">
+      <label id="dialog-name" hidden>Wallet name<input name="name" maxlength="100" placeholder="Travel wallet"></label>
+      <label id="dialog-currency" hidden>Currency<select name="currency"><option>INR</option><option>USD</option><option>EUR</option><option>GBP</option></select></label>
+      <label id="dialog-recipient" hidden>Recipient wallet ID<input name="recipient" placeholder="Paste the recipient’s wallet ID"></label>
+      <label id="dialog-amount" hidden>Amount<input name="amount" inputmode="decimal" placeholder="0.00"></label>
+      <p class="notice" id="dialog-status" role="status"></p>
+      <button type="submit" class="button primary wide" id="dialog-submit"></button>
+    </form>
+  </dialog>
+  <p id="loading" class="loading" role="status">Opening Ledgerline…</p>
+</body>
+</html>

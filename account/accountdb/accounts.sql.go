@@ -53,6 +53,44 @@ func (q *Queries) CreateAccount(ctx context.Context, arg CreateAccountParams) (A
 	return i, err
 }
 
+const ensurePlatformAccount = `-- name: EnsurePlatformAccount :one
+INSERT INTO accounts (account_number, name, currency, account_type, status, allow_negative)
+VALUES ($1, $2, $3, $4, 'active', true)
+ON CONFLICT (currency, account_type) WHERE owner_id IS NULL
+DO UPDATE SET name = accounts.name
+RETURNING id, owner_id, account_number, name, currency, account_type, status, created_at, updated_at, allow_negative
+`
+
+type EnsurePlatformAccountParams struct {
+	AccountNumber string `json:"account_number"`
+	Name          string `json:"name"`
+	Currency      string `json:"currency"`
+	AccountType   string `json:"account_type"`
+}
+
+func (q *Queries) EnsurePlatformAccount(ctx context.Context, arg EnsurePlatformAccountParams) (Account, error) {
+	row := q.db.QueryRow(ctx, ensurePlatformAccount,
+		arg.AccountNumber,
+		arg.Name,
+		arg.Currency,
+		arg.AccountType,
+	)
+	var i Account
+	err := row.Scan(
+		&i.ID,
+		&i.OwnerID,
+		&i.AccountNumber,
+		&i.Name,
+		&i.Currency,
+		&i.AccountType,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.AllowNegative,
+	)
+	return i, err
+}
+
 const getAccountByID = `-- name: GetAccountByID :one
 SELECT id, owner_id, account_number, name, currency, account_type, status, created_at, updated_at, allow_negative
 FROM accounts

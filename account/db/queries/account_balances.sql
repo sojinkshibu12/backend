@@ -18,3 +18,6 @@ FOR UPDATE;
 UPDATE account_balances
 SET available_balance = $2, pending_balance = $3
 WHERE account_id = $1;
+
+-- name: EnsureAccountBalance :exec
+INSERT INTO account_balances (account_id) VALUES ($1) ON CONFLICT (account_id) DO NOTHING;

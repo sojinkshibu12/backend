@@ -21,18 +21,20 @@
 - [x] Failure path records `transaction.failed` and marks idempotency keys failed in a separate transaction.
 - [x] Implemented REST endpoints for accounts, balances, transfers, deposits, withdrawals and transaction history.
 - [x] Added `POST /api/users`: creates a user and provisions the default wallet synchronously, with compensation if provisioning fails.
-- [x] Ownership middleware (`X-User-ID`) so users can only access their own accounts (JWT is a future replacement).
+- [x] JWT-backed ownership checks on the public API.
 - [x] Unit tests for validation and debit/credit balancing.
 - [x] Integration tests: account creation, transfer, insufficient balance, duplicate idempotency, currency mismatch, concurrent transfers, ledger immutability, unbalanced rejection, balance reconciliation.
 
 ### Known limitations / next steps
 
-- [ ] Replace SHA-256 password hashing with bcrypt or argon2id before production.
-- [ ] Replace `X-User-ID` with verified JWT claims and propagate identity via context.
+- [x] Salt passwords with PBKDF2-SHA256 and upgrade older hashes on login.
+- [x] Serve the Ledgerline frontend, including registration, login, and wallet activity.
+- [x] Integrate Stripe Checkout, signed webhooks, and full refunds.
 - [ ] Add a real user-registration outbox event + Kafka consumer for eventual wallet provisioning.
-- [ ] Implement reversal transactions and an explicit `reversal` API endpoint.
+- [x] Let recipients post a compensating reversal for a received transfer.
+- [x] Quote and post currency conversions between owned wallets.
 - [ ] Add `pending_balance` usage (authorization/capture flows) instead of the current single-step posting.
-- [ ] Add an HTTP client/consumer side that deduplicates Kafka events by `event_id`.
+- [x] Persist consumed wallet events and deduplicate by `event_id`.
 - [ ] Consider `SERIALIZABLE` isolation or explicit ledger checksums for stronger audit guarantees.
 - [ ] Add CI wiring for `make test` and `sqlc generate` drift checks.
 

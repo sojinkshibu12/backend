@@ -28,3 +28,10 @@ ORDER BY created_at DESC;
 UPDATE accounts
 SET status = $2
 WHERE id = $1;
+
+-- name: EnsurePlatformAccount :one
+INSERT INTO accounts (account_number, name, currency, account_type, status, allow_negative)
+VALUES ($1, $2, $3, $4, 'active', true)
+ON CONFLICT (currency, account_type) WHERE owner_id IS NULL
+DO UPDATE SET name = accounts.name
+RETURNING *;

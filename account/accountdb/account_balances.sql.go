@@ -29,6 +29,15 @@ func (q *Queries) CreateAccountBalance(ctx context.Context, accountID uuid.UUID)
 	return i, err
 }
 
+const ensureAccountBalance = `-- name: EnsureAccountBalance :exec
+INSERT INTO account_balances (account_id) VALUES ($1) ON CONFLICT (account_id) DO NOTHING
+`
+
+func (q *Queries) EnsureAccountBalance(ctx context.Context, accountID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, ensureAccountBalance, accountID)
+	return err
+}
+
 const getAccountBalance = `-- name: GetAccountBalance :one
 SELECT account_id, available_balance, pending_balance, updated_at
 FROM account_balances

@@ -173,6 +173,20 @@ func (q *Queries) ListTransactionsByAccount(ctx context.Context, arg ListTransac
 	return items, nil
 }
 
+const markTransferReversed = `-- name: MarkTransferReversed :one
+UPDATE transactions
+SET status = 'reversed'
+WHERE id = $1 AND status = 'posted' AND transaction_type = 'transfer'
+RETURNING id
+`
+
+func (q *Queries) MarkTransferReversed(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, markTransferReversed, id)
+	var id_2 uuid.UUID
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
 const postTransaction = `-- name: PostTransaction :exec
 UPDATE transactions
 SET status = 'posted', posted_at = NOW()
