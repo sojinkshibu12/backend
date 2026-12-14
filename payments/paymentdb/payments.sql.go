@@ -18,7 +18,7 @@ INSERT INTO payments (
     idempotency_scope, idempotency_key, description
 )
 VALUES ($1, $2, $3, $4, $5, $6, $7)
-RETURNING id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at
+RETURNING id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at, stripe_manual_capture
 `
 
 type CreatePaymentParams struct {
@@ -59,12 +59,13 @@ func (q *Queries) CreatePayment(ctx context.Context, arg CreatePaymentParams) (P
 		&i.WalletAccountID,
 		&i.WalletCreditTransactionID,
 		&i.WalletCreditDueAt,
+		&i.StripeManualCapture,
 	)
 	return i, err
 }
 
 const getPaymentByID = `-- name: GetPaymentByID :one
-SELECT id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at
+SELECT id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at, stripe_manual_capture
 FROM payments
 WHERE id = $1
 `
@@ -89,12 +90,13 @@ func (q *Queries) GetPaymentByID(ctx context.Context, id uuid.UUID) (Payment, er
 		&i.WalletAccountID,
 		&i.WalletCreditTransactionID,
 		&i.WalletCreditDueAt,
+		&i.StripeManualCapture,
 	)
 	return i, err
 }
 
 const getPaymentByIdempotency = `-- name: GetPaymentByIdempotency :one
-SELECT id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at
+SELECT id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at, stripe_manual_capture
 FROM payments
 WHERE idempotency_scope = $1 AND idempotency_key = $2
 `
@@ -124,12 +126,13 @@ func (q *Queries) GetPaymentByIdempotency(ctx context.Context, arg GetPaymentByI
 		&i.WalletAccountID,
 		&i.WalletCreditTransactionID,
 		&i.WalletCreditDueAt,
+		&i.StripeManualCapture,
 	)
 	return i, err
 }
 
 const listPaymentsByCustomer = `-- name: ListPaymentsByCustomer :many
-SELECT id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at
+SELECT id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at, stripe_manual_capture
 FROM payments
 WHERE customer_id = $1
 ORDER BY created_at DESC
@@ -168,6 +171,7 @@ func (q *Queries) ListPaymentsByCustomer(ctx context.Context, arg ListPaymentsBy
 			&i.WalletAccountID,
 			&i.WalletCreditTransactionID,
 			&i.WalletCreditDueAt,
+			&i.StripeManualCapture,
 		); err != nil {
 			return nil, err
 		}

@@ -25,6 +25,7 @@ import (
 	accountservice "github.com/sojinkshibu/go-backend/account/account"
 	accountrepo "github.com/sojinkshibu/go-backend/account/repository"
 	transactionservice "github.com/sojinkshibu/go-backend/account/transaction"
+	"github.com/sojinkshibu/go-backend/api/internal/psp"
 	"github.com/sojinkshibu/go-backend/payments/walletfunding"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -110,13 +111,17 @@ func TestStripeWalletFundingPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := stripePayments{
-		db: payments, key: "sk_test_fixture", secret: "whsec_fixture", origin: "http://localhost:8020",
+		db: payments, secret: "whsec_fixture", origin: "http://localhost:8020",
 		walletEnabled: true, wallets: accounts, funding: walletfunding.New(payments, stripeLedger{ledger: ledger}),
 	}
 	const amount int64 = 2500
 	refundCalls := 0
 	refundStatus := "failed"
-	p.client = &http.Client{Transport: stripeTestTransport(func(r *http.Request) (*http.Response, error) {
+	var manualID string
+	captureCalls := 0
+	authorizationReference := ""
+	manualCaptured := false
+	p.provider = psp.NewStripe("sk_test_fixture", &http.Client{Transport: stripeTestTransport(func(r *http.Request) (*http.Response, error) {
 		if err := r.ParseForm(); err != nil {
 			return nil, err
 		}
@@ -127,7 +132,24 @@ func TestStripeWalletFundingPostgres(t *testing.T) {
 			if id == "" {
 				return nil, fmt.Errorf("missing payment metadata")
 			}
+			if r.Form.Get("payment_intent_data[capture_method]") == "manual" {
+				manualID = id
+			}
 			response = fmt.Sprintf(`{"id":"cs_%s","url":"https://checkout.stripe.com/c/pay/example"}`, id)
+		case "/v1/payment_intents/pi_" + manualID:
+			response = fmt.Sprintf(`{"id":"pi_%s","amount":2500,"amount_capturable":2500,"currency":"inr","status":"requires_capture","metadata":{"payment_id":%q}}`,
+				manualID, authorizationReference)
+			if manualCaptured {
+				response = fmt.Sprintf(`{"id":"pi_%s","amount":2500,"amount_received":2500,"currency":"inr","status":"succeeded","metadata":{"payment_id":%q}}`,
+					manualID, authorizationReference)
+			}
+		case "/v1/payment_intents/pi_" + manualID + "/capture":
+			captureCalls++
+			if r.Header.Get("Idempotency-Key") != "wallet-capture-"+manualID {
+				return nil, fmt.Errorf("incorrect capture key")
+			}
+			manualCaptured = true
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"id":`))}, nil
 		case "/v1/refunds":
 			refundCalls++
 			intent, id := r.FormValue("payment_intent"), r.FormValue("metadata[refund_id]")
@@ -136,7 +158,7 @@ func TestStripeWalletFundingPostgres(t *testing.T) {
 			return nil, fmt.Errorf("unexpected Stripe path %s", r.URL.Path)
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(response))}, nil
-	})}
+	})})
 	balance := func(want int64) {
 		t.Helper()
 		got, err := repo.Queries().GetAccountBalance(ctx, wallet.ID)
@@ -172,7 +194,7 @@ func TestStripeWalletFundingPostgres(t *testing.T) {
 		}
 		return id
 	}
-	deliver := func(payment uuid.UUID, paid, correct bool) {
+	deliverWithStatus := func(payment uuid.UUID, paid, correct bool, want int) {
 		t.Helper()
 		status := "unpaid"
 		if paid {
@@ -191,8 +213,9 @@ func TestStripeWalletFundingPostgres(t *testing.T) {
 		req.Header.Set("Stripe-Signature", fmt.Sprintf("t=%d,v1=%s", ts, hex.EncodeToString(mac.Sum(nil))))
 		w := httptest.NewRecorder()
 		p.webhook(w, req)
-		assertCode(w, 204)
+		assertCode(w, want)
 	}
+	deliver := func(payment uuid.UUID, paid, correct bool) { deliverWithStatus(payment, paid, correct, 204) }
 	testLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	runJobs := func() { p.applyFundingJobs(ctx, testLogger) }
 	refund := func(owner, payment uuid.UUID, want int) *httptest.ResponseRecorder {
@@ -284,5 +307,31 @@ func TestStripeWalletFundingPostgres(t *testing.T) {
 		!bytes.Contains(secondPage["payments"], []byte(first.String())) ||
 		string(history(foreignOwner, "")["payments"]) != "[]" {
 		t.Fatal("history pagination lost a payment or crossed ownership")
+	}
+
+	p.manualCapture = true
+	manual := checkout(owner, wallet.ID, uuid.New(), "INR", 201)
+	if manualID != manual.String() {
+		t.Fatal("manual capture mode did not reach Stripe")
+	}
+	p.manualCapture = false // Stored policy also applies after a configuration change.
+	authorizationReference = first.String()
+	deliverWithStatus(manual, false, true, 502)
+	runJobs()
+	balance(amount)
+	if captureCalls != 0 {
+		t.Fatal("captured an authorization for a different payment")
+	}
+	authorizationReference = manual.String()
+	// Stripe captured the PaymentIntent but its response could not be decoded.
+	deliverWithStatus(manual, false, true, 502)
+	runJobs()
+	balance(amount)
+	deliver(manual, false, true)
+	deliver(manual, false, true)
+	runJobs()
+	balance(2 * amount)
+	if captureCalls != 1 {
+		t.Fatalf("expected one capture, got %d", captureCalls)
 	}
 }

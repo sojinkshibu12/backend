@@ -9,6 +9,8 @@ require (
 	github.com/sojinkshibu/go-backend/account v0.0.0
 	github.com/sojinkshibu/go-backend/payments v0.0.0-00010101000000-000000000000
 	github.com/sojinkshibu/go-backend/users v0.0.0
+	github.com/sony/gobreaker/v2 v2.4.0
+	github.com/stripe/stripe-go/v84 v84.4.1
 	github.com/testcontainers/testcontainers-go v0.42.0
 	github.com/testcontainers/testcontainers-go/modules/postgres v0.42.0
 )

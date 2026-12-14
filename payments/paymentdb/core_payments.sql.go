@@ -16,7 +16,7 @@ import (
 const cancelOwnedCorePayment = `-- name: CancelOwnedCorePayment :one
 UPDATE payments SET status = 'canceled'
 WHERE id = $1 AND customer_id = $2 AND idempotency_scope = 'payment.core' AND status = 'pending'
-RETURNING id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at
+RETURNING id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at, stripe_manual_capture
 `
 
 type CancelOwnedCorePaymentParams struct {
@@ -44,6 +44,7 @@ func (q *Queries) CancelOwnedCorePayment(ctx context.Context, arg CancelOwnedCor
 		&i.WalletAccountID,
 		&i.WalletCreditTransactionID,
 		&i.WalletCreditDueAt,
+		&i.StripeManualCapture,
 	)
 	return i, err
 }
@@ -69,7 +70,7 @@ func (q *Queries) ClaimCorePaymentKey(ctx context.Context, arg ClaimCorePaymentK
 }
 
 const getOwnedCorePayment = `-- name: GetOwnedCorePayment :one
-SELECT id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at FROM payments
+SELECT id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at, stripe_manual_capture FROM payments
 WHERE id = $1 AND customer_id = $2 AND idempotency_scope = 'payment.core'
 `
 
@@ -98,12 +99,13 @@ func (q *Queries) GetOwnedCorePayment(ctx context.Context, arg GetOwnedCorePayme
 		&i.WalletAccountID,
 		&i.WalletCreditTransactionID,
 		&i.WalletCreditDueAt,
+		&i.StripeManualCapture,
 	)
 	return i, err
 }
 
 const getOwnedCorePaymentByKey = `-- name: GetOwnedCorePaymentByKey :one
-SELECT id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at FROM payments
+SELECT id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at, stripe_manual_capture FROM payments
 WHERE idempotency_key = $1 AND customer_id = $2 AND idempotency_scope = 'payment.core'
 `
 
@@ -132,12 +134,13 @@ func (q *Queries) GetOwnedCorePaymentByKey(ctx context.Context, arg GetOwnedCore
 		&i.WalletAccountID,
 		&i.WalletCreditTransactionID,
 		&i.WalletCreditDueAt,
+		&i.StripeManualCapture,
 	)
 	return i, err
 }
 
 const listOwnedCorePayments = `-- name: ListOwnedCorePayments :many
-SELECT id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at FROM payments
+SELECT id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at, stripe_manual_capture FROM payments
 WHERE customer_id = $1 AND idempotency_scope = 'payment.core'
   AND ($2::timestamptz IS NULL
     OR (created_at, id) < ($2::timestamptz, $3::uuid))
@@ -183,6 +186,7 @@ func (q *Queries) ListOwnedCorePayments(ctx context.Context, arg ListOwnedCorePa
 			&i.WalletAccountID,
 			&i.WalletCreditTransactionID,
 			&i.WalletCreditDueAt,
+			&i.StripeManualCapture,
 		); err != nil {
 			return nil, err
 		}
@@ -195,7 +199,7 @@ func (q *Queries) ListOwnedCorePayments(ctx context.Context, arg ListOwnedCorePa
 }
 
 const lockOwnedCorePayment = `-- name: LockOwnedCorePayment :one
-SELECT id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at FROM payments
+SELECT id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at, stripe_manual_capture FROM payments
 WHERE id = $1 AND customer_id = $2 AND idempotency_scope = 'payment.core'
 FOR UPDATE
 `
@@ -225,6 +229,7 @@ func (q *Queries) LockOwnedCorePayment(ctx context.Context, arg LockOwnedCorePay
 		&i.WalletAccountID,
 		&i.WalletCreditTransactionID,
 		&i.WalletCreditDueAt,
+		&i.StripeManualCapture,
 	)
 	return i, err
 }
@@ -232,7 +237,7 @@ func (q *Queries) LockOwnedCorePayment(ctx context.Context, arg LockOwnedCorePay
 const updateOwnedCorePaymentDescription = `-- name: UpdateOwnedCorePaymentDescription :one
 UPDATE payments SET description = $3
 WHERE id = $1 AND customer_id = $2 AND idempotency_scope = 'payment.core' AND status = 'pending'
-RETURNING id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at
+RETURNING id, customer_id, amount_minor, currency, status, idempotency_scope, idempotency_key, description, created_at, updated_at, stripe_session_id, stripe_checkout_url, stripe_intent_id, wallet_account_id, wallet_credit_transaction_id, wallet_credit_due_at, stripe_manual_capture
 `
 
 type UpdateOwnedCorePaymentDescriptionParams struct {
@@ -261,6 +266,7 @@ func (q *Queries) UpdateOwnedCorePaymentDescription(ctx context.Context, arg Upd
 		&i.WalletAccountID,
 		&i.WalletCreditTransactionID,
 		&i.WalletCreditDueAt,
+		&i.StripeManualCapture,
 	)
 	return i, err
 }

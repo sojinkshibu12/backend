@@ -8,14 +8,14 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
-	"net/url"
-	"strconv"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	accountservice "github.com/sojinkshibu/go-backend/account/account"
 	"github.com/sojinkshibu/go-backend/account/logging"
 	transactionservice "github.com/sojinkshibu/go-backend/account/transaction"
+	"github.com/sojinkshibu/go-backend/api/internal/psp"
 	"github.com/sojinkshibu/go-backend/payments/walletfunding"
 )
 
@@ -100,22 +100,91 @@ func (p stripePayments) writeCheckoutStatus(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"status": status, "wallet_credited": credited, "account_id": account})
 }
 
+func (p stripePayments) reconcileCheckout(w http.ResponseWriter, r *http.Request, checkout psp.Checkout, id uuid.UUID) bool {
+	ctx := r.Context()
+	if checkout.Expired {
+		if err := p.recordExpiredCheckout(ctx, checkout, id); err != nil {
+			paymentDBError(w, r, err)
+			return false
+		}
+		return true
+	}
+	if (!checkout.Complete && !checkout.Paid) || checkout.PaymentID == "" {
+		return true
+	}
+	var manual bool
+	err := p.db.QueryRow(ctx, `SELECT stripe_manual_capture FROM payments
+		WHERE id=$1 AND idempotency_scope=$2 AND status='pending'
+		AND (stripe_session_id IS NULL OR stripe_session_id=$3) AND amount_minor=$4 AND currency=$5`,
+		id, checkoutScope, checkout.ID, checkout.Money.Minor, checkout.Money.Currency).Scan(&manual)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return true
+	}
+	if err != nil {
+		paymentDBError(w, r, err)
+		return false
+	}
+	if manual {
+		if !checkout.Complete {
+			return true
+		}
+		if !p.walletEnabled {
+			providerError(w, psp.ErrUnavailable, "Wallet capture requires the configured Stripe sandbox.")
+			return false
+		}
+		if err := p.captureAuthorized(ctx, checkout, id); err != nil {
+			// A non-2xx webhook response lets Stripe retry after an interrupted capture.
+			providerError(w, err, "Stripe has not confirmed capture. Check this payment again shortly.")
+			return false
+		}
+	} else if !checkout.Paid {
+		return true
+	}
+	if err := p.funding.Capture(ctx, id, checkout.ID, checkout.PaymentID, checkout.Money, p.walletEnabled); err != nil {
+		paymentDBError(w, r, err)
+		return false
+	}
+	return true
+}
+
+func (p stripePayments) captureAuthorized(ctx context.Context, checkout psp.Checkout, id uuid.UUID) error {
+	payment, err := p.provider.Authorize(ctx, checkout.PaymentID)
+	if err != nil && !(errors.Is(err, psp.ErrConflict) && payment.State == psp.Captured) {
+		return err
+	}
+	if payment.Reference != id.String() || payment.ID != checkout.PaymentID || payment.Money != checkout.Money {
+		return psp.ErrInvalidResponse
+	}
+	if payment.State == psp.Captured {
+		return nil
+	}
+	payment, err = p.provider.Capture(ctx, checkout.PaymentID, "wallet-capture-"+id.String())
+	if err != nil {
+		return err
+	}
+	if payment.Reference != id.String() || payment.ID != checkout.PaymentID || payment.Money != checkout.Money {
+		return psp.ErrInvalidResponse
+	}
+	if payment.State != psp.Captured {
+		return psp.ErrConflict
+	}
+	return nil
+}
+
 func (p stripePayments) processWalletRefund(ctx context.Context, id uuid.UUID, retry bool) (string, error) {
 	attempt, err := p.funding.PrepareRefund(ctx, id, retry)
 	if err != nil || !attempt.ContactStripe {
 		return attempt.Status, err
 	}
-	var result stripeObject
+	var result psp.Refund
 	if attempt.StripeID == nil {
-		result, err = p.post(ctx, "refunds", "wallet-refund-"+id.String(), url.Values{
-			"payment_intent": {attempt.Intent}, "amount": {strconv.FormatInt(attempt.Amount, 10)}, "metadata[refund_id]": {id.String()},
+		result, err = p.provider.Refund(ctx, psp.RefundRequest{
+			Key: "wallet-refund-" + id.String(), RefundID: id.String(), PaymentID: attempt.Intent, Amount: attempt.Amount,
 		})
 	} else {
-		req, requestErr := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.stripe.com/v1/refunds/"+url.PathEscape(*attempt.StripeID), nil)
-		if requestErr != nil {
-			return attempt.Status, requestErr
-		}
-		result, err = p.do(req)
+		var details psp.Result
+		details, err = p.provider.GetPayment(ctx, psp.Reference{Resource: psp.RefundRecord, ID: *attempt.StripeID})
+		result = details.Refund
 	}
 	if err != nil {
 		return attempt.Status, err

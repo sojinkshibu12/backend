@@ -33,16 +33,17 @@ func NewWalletFunding(db *pgxpool.Pool, ledger WalletLedger) *WalletFunding {
 }
 
 type StripeCheckout struct {
-	ID        uuid.UUID
-	Money     domain.Money
-	Status    domain.PaymentStatus
-	URL       *string
-	WalletID  *uuid.UUID
-	CreatedAt time.Time
+	ID            uuid.UUID
+	Money         domain.Money
+	Status        domain.PaymentStatus
+	URL           *string
+	WalletID      *uuid.UUID
+	CreatedAt     time.Time
+	ManualCapture bool
 }
 
 // Checkout records a stable, owner-scoped intent before contacting Stripe.
-func (s *WalletFunding) Checkout(ctx context.Context, owner, requestID uuid.UUID, money domain.Money, wallet *uuid.UUID) (StripeCheckout, error) {
+func (s *WalletFunding) Checkout(ctx context.Context, owner, requestID uuid.UUID, money domain.Money, wallet *uuid.UUID, manual bool) (StripeCheckout, error) {
 	var result StripeCheckout
 	key := owner.String() + ":" + requestID.String()
 	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
@@ -50,12 +51,12 @@ func (s *WalletFunding) Checkout(ctx context.Context, owner, requestID uuid.UUID
 			VALUES ('stripe.checkout',$1,$1,NOW()+interval '1 day') ON CONFLICT (scope,key) DO NOTHING`, key); err != nil {
 			return err
 		}
-		return tx.QueryRow(ctx, `INSERT INTO payments (customer_id,amount_minor,currency,idempotency_scope,idempotency_key,wallet_account_id)
-			VALUES ($1,$2,$3,'stripe.checkout',$4,$5) ON CONFLICT (idempotency_scope,idempotency_key)
+		return tx.QueryRow(ctx, `INSERT INTO payments (customer_id,amount_minor,currency,idempotency_scope,idempotency_key,wallet_account_id,stripe_manual_capture)
+			VALUES ($1,$2,$3,'stripe.checkout',$4,$5,$6) ON CONFLICT (idempotency_scope,idempotency_key)
 			DO UPDATE SET idempotency_key=EXCLUDED.idempotency_key WHERE payments.customer_id=EXCLUDED.customer_id
-			RETURNING id,amount_minor,currency,status,stripe_checkout_url,wallet_account_id,created_at`,
-			owner, money.Minor, money.Currency, key, wallet).Scan(&result.ID, &result.Money.Minor, &result.Money.Currency,
-			&result.Status, &result.URL, &result.WalletID, &result.CreatedAt)
+			RETURNING id,amount_minor,currency,status,stripe_checkout_url,wallet_account_id,created_at,stripe_manual_capture`,
+			owner, money.Minor, money.Currency, key, wallet, manual).Scan(&result.ID, &result.Money.Minor, &result.Money.Currency,
+			&result.Status, &result.URL, &result.WalletID, &result.CreatedAt, &result.ManualCapture)
 	})
 	return result, err
 }

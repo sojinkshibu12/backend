@@ -71,6 +71,7 @@ go run ./api
 | `ENABLE_DEMO_LEDGER` | Set to `true` on local HTTP to show the demo funds action and enable simulated deposits and withdrawals. |
 | `WALLET_FX_RATES` | JSON object mapping ordered currency pairs to decimal strings. Configured pairs support wallet conversion at the entered rates. |
 | `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` | Enable Stripe payments and signed webhook processing. Use test credentials for local development. |
+| `STRIPE_MANUAL_CAPTURE` | Defaults to `false`. Set to `true` to authorize and then capture new wallet top-ups in Stripe test mode. |
 | `LOG_LEVEL` | `info`. Use `debug` for more detail or `warn` and `error` for fewer messages. |
 | `LOG_FORMAT` | `json` for structured logs, or `text` for local reading. Both write to standard error. |
 | `USERS_DATABASE_URL` | `postgres://users_service:users_password@localhost:5433/users?sslmode=disable` |
@@ -188,6 +189,14 @@ Alice should have `7500` (₹75.00), and Bob should have `2000` (₹20.00). Alic
 A signed webhook or a server-side Stripe status check confirms that Checkout was paid. The payment stores its destination wallet and the ledger credits it once, even if both confirmations arrive. Only payments created with a wallet ID are eligible, so earlier Checkout records retain their original balance history. Wallet funding is enabled with Stripe test keys. Stripe lists restrictions for products that store value. [Stripe restricted businesses](https://stripe.com/legal/restricted-businesses)
 
 Wallet funding and refund coordination lives in `payments/internal/transactions`. The wallet API calls the account ledger in-process. Pending work is stored in the payments database, and retries use stable ledger references across the payment and account databases. An ambiguous provider outcome can leave a refund marked **Needs review** with funds reserved. Checkout errors use RFC 7807 problem details. [Wallet Payments OpenAPI](api/openapi-wallet-payments.yaml)
+
+### Stripe provider integration
+
+The wallet API runs the provider integration in-process under `api/internal/psp`. The `Provider` interface covers hosted Checkout, authorization verification, capture, cancellation, refunds, and status reads. Cards are entered on Stripe's hosted page. The service accepts signed webhooks and keeps the API key and webhook signing secret in the server environment. [Stripe hosted Checkout](https://docs.stripe.com/payments/checkout)
+
+Run `make migrate-payments-up` before restarting the API. To try separate authorization and capture, set `$env:STRIPE_MANUAL_CAPTURE = 'true'` in the PowerShell terminal that runs `make api`, then complete a new test top-up. The server verifies the authorization's PaymentIntent, amount, currency, and local payment reference before capturing. The wallet credits only after Stripe confirms capture. By default Stripe captures automatically. Each payment stores its capture mode so an in-flight payment retains its mode across restarts. [Stripe capture API](https://docs.stripe.com/api/payment_intents/capture)
+
+The Stripe SDK uses a custom HTTP client with a two-second attempt deadline, a seven-second operation deadline, and blocked redirects. Transient failures can trigger up to two retries with backoff when a mutation carries a stable provider idempotency key. Reads make one attempt. A circuit opens for 30 seconds after five consecutive upstream failures, then allows a recovery probe. Provider error bodies stay internal. Run `go test ./api/internal/psp` for the fake-Stripe HTTP contract tests.
 
 ### Test an exchange
 

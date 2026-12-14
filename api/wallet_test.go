@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/sojinkshibu/go-backend/api/internal/psp"
 	"github.com/sojinkshibu/go-backend/payments/walletfunding"
 )
 
@@ -76,7 +77,7 @@ func TestStripeCheckoutAndRefundWithDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	p := stripePayments{db: pool, key: "sk_test_placeholder", secret: "whsec_placeholder", origin: "http://localhost:8020", funding: walletfunding.New(pool, nil)}
+	p := stripePayments{db: pool, secret: "whsec_placeholder", origin: "http://localhost:8020", funding: walletfunding.New(pool, nil)}
 	owner, requestID := uuid.New(), uuid.New()
 	intent := "pi_" + requestID.String()
 	session := "cs_" + requestID.String()
@@ -85,7 +86,7 @@ func TestStripeCheckoutAndRefundWithDatabase(t *testing.T) {
 	checkoutCalls := 0
 	statusChecks := 0
 	var paymentID uuid.UUID
-	p.client = &http.Client{Transport: stripeTestTransport(func(r *http.Request) (*http.Response, error) {
+	p.provider = psp.NewStripe("sk_test_placeholder", &http.Client{Transport: stripeTestTransport(func(r *http.Request) (*http.Response, error) {
 		remoteCalls++
 		if err := r.ParseForm(); err != nil {
 			return nil, err
@@ -125,7 +126,7 @@ func TestStripeCheckoutAndRefundWithDatabase(t *testing.T) {
 			return nil, fmt.Errorf("unexpected Stripe path %q", r.URL.Path)
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
-	})}
+	})})
 
 	checkout := httptest.NewRequest(http.MethodPost, "/api/payments", strings.NewReader(fmt.Sprintf(`{"request_id":%q,"currency":"USD","amount_minor":1200}`, requestID)))
 	checkout.Header.Set("X-Wallet-Request", "1")

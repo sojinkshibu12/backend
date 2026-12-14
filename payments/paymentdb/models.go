@@ -54,6 +54,7 @@ type Payment struct {
 	WalletAccountID           *uuid.UUID  `json:"wallet_account_id"`
 	WalletCreditTransactionID *uuid.UUID  `json:"wallet_credit_transaction_id"`
 	WalletCreditDueAt         *time.Time  `json:"wallet_credit_due_at"`
+	StripeManualCapture       bool        `json:"stripe_manual_capture"`
 }
 
 type PaymentEvent struct {
