@@ -89,18 +89,17 @@ select { appearance: none; padding-right: 2rem; background-image: linear-gradien
 .panel { background: var(--white); border: 1px solid var(--line); border-radius: 1.05rem; margin-top: 1.15rem; padding: 1.35rem; }
 .panel h2, .dialog-heading h2 { font-size: 1.28rem; letter-spacing: -.025em; }
 .panel-heading, .dialog-heading { display: flex; gap: 1rem; align-items: center; justify-content: space-between; }
-.panel-heading p, .payment-form-panel > p { margin-top: .25rem; }
+.panel-heading p { margin-top: .25rem; }
 .table-scroll { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; margin-top: 1rem; }
 th, td { border-bottom: 1px solid #e5ebe3; padding: .7rem .6rem; white-space: nowrap; }
 th { font-size: .875rem; color: var(--muted); background: #f5f7f2; }
 td { font-size: .9375rem; }
 td:last-child { text-align: right; }
-.table-actions { display: flex; gap: .4rem; justify-content: end; }
 .pill { border-radius: 2rem; padding: .28rem .65rem; background: #e9f3e7; color: #295634; font-weight: 650; font-size: .875rem; }
 .pill.pending { color: #705317; background: #f7efda; }
 .pill.failed, .pill.canceled { color: #852a29; background: #f9e8e7; }
-.inline-form, .quote-form { margin-top: 1.25rem; grid-template-columns: minmax(8rem, 1.5fr) minmax(5.5rem, 1fr) max-content; align-items: end; }
+.bank-form, .quote-form { margin-top: 1.25rem; grid-template-columns: minmax(8rem, 1.5fr) minmax(5.5rem, 1fr) max-content; align-items: end; }
 .quote-form { grid-template-columns: minmax(8rem, 1.5fr) repeat(2, minmax(5.5rem, 1fr)) max-content; }
 .quote-result { margin-top: 1rem; padding: 1.3rem; background: #eff5e7; border-radius: .8rem; }
 .quote-result strong { display: block; font-size: 2rem; }
@@ -130,8 +129,8 @@ dialog form { margin-top: 1rem; }
 @media (max-width: 38rem) {
   .nav button span { display: none; }
   .page-title { align-items: start; flex-direction: column; }
-  .inline-form, .quote-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .inline-form button, .quote-form button { grid-column: 1 / -1; }
+  .bank-form, .quote-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bank-form button, .quote-form button { grid-column: 1 / -1; }
   .quote-form label:first-child { grid-column: 1 / -1; }
   .session-label { display: none; }
 }

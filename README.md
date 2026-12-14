@@ -1,6 +1,6 @@
 # Ledgerline Wallet
 
-Ledgerline is a wallet portal and Go API. Register and sign in to manage currency wallets, send and return transfers, view balances and transaction history, pay through Stripe Checkout, request a refund, and convert between supported currencies. Wallet movements use a double-entry ledger. The account outbox publishes to Kafka, where an activity consumer records events in the accounts database.
+Ledgerline is a wallet portal and Go API. Register and sign in to manage currency wallets, send and return wallet payments, link simulated Indian bank accounts, and convert between supported currencies. Wallet movements use a double-entry ledger. The account outbox publishes to Kafka, where an activity consumer records events in the accounts database.
 
 ## How the project fits together
 
@@ -16,15 +16,13 @@ flowchart LR
     Publisher --> Kafka[Kafka]
     Kafka --> Consumer[Activity consumer]
     Consumer --> Accounts
-    API --> Stripe[Stripe Checkout]
-    Stripe --> API
     API --> Payments
     Smoke[Payments smoke command] --> Payments[(Payments database)]
 ```
 
 | Module | Responsibility | Where to start |
 | --- | --- | --- |
-| `api/` | Serves the dashboard, verifies JWTs, integrates Stripe and FX quotes, and runs Kafka workers. Also contains two database smoke commands. | [api/main.go](api/main.go), [frontend](api/web) |
+| `api/` | Serves the dashboard, authenticates wallet payments and demo bank links, fetches FX reference quotes, and runs Kafka workers. | [api/main.go](api/main.go), [frontend](api/web) |
 | `gateway/` | Routes requests to Identity, validates access JWTs at the edge, and applies correlation IDs, CORS, body limits, and per-user and per-IP rate limits. | [gateway entry point](gateway/main.go), [route table](gateway/routes.json) |
 | `users/` | Implements identity, password hashing, Ed25519 access tokens, roles, and refresh rotation. Runs as a standalone service or inside the wallet API. | [identity main](users/cmd/identity/main.go), [OpenAPI](users/identity/openapi.yaml), [users migrations](users/db/migrations) |
 | `account/` | Implements wallet creation, ownership checks, transaction posting, balance queries, reconciliation, and Kafka publishing. | [HTTP handlers](account/handler/http.go), [transaction service](account/transaction/service.go) |
@@ -70,14 +68,12 @@ go run ./api
 | `IDENTITY_ISSUER` and `IDENTITY_AUDIENCE` | JWT claims for service verification. Default to `ledgerline-identity` and `wallet`. |
 | `ENABLE_DEMO_LEDGER` | Set to `true` on local HTTP to show the demo funds action and enable simulated deposits and withdrawals. |
 | `WALLET_FX_RATES` | JSON object mapping ordered currency pairs to decimal strings. Configured pairs support wallet conversion at the entered rates. |
-| `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` | Enable Stripe payments and signed webhook processing. Use test credentials for local development. |
-| `STRIPE_MANUAL_CAPTURE` | Defaults to `false`. Set to `true` to authorize and then capture new wallet top-ups in Stripe test mode. |
 | `LOG_LEVEL` | `info`. Use `debug` for more detail or `warn` and `error` for fewer messages. |
 | `LOG_FORMAT` | `json` for structured logs, or `text` for local reading. Both write to standard error. |
 | `USERS_DATABASE_URL` | `postgres://users_service:users_password@localhost:5433/users?sslmode=disable` |
 | `ACCOUNTS_DATABASE_URL` | `postgres://account_service:account_password@localhost:5433/accounts?sslmode=disable` |
 | `KAFKA_BROKERS` | `localhost:9092`, or a comma-separated list of brokers |
-| `PAYMENTS_DATABASE_URL` | Stripe payment storage. Defaults to `postgres://payments_service:payments_password@localhost:5433/payments?sslmode=disable`. The Makefile uses the separate variable `PAYMENTS_URL` for migrations. |
+| `PAYMENTS_DATABASE_URL` | Standalone payments service database. Defaults to `postgres://payments_service:payments_password@localhost:5433/payments?sslmode=disable`. The Makefile uses `PAYMENTS_URL` for migrations. |
 
 [Docker Compose](docker-compose.yml) starts PostgreSQL 17 on host port `5433`, Kafka 3.9.0 on `9092`, and Redis 7 on `6379`. Redis is present in Compose and currently unused by the Go code. All three databases share the local PostgreSQL instance, with separate login roles and database ownership. The [initialization script](docker/postgres/init/001-init.sql) creates the databases and roles only when PostgreSQL starts with an empty data volume. Goose creates the application tables separately.
 
@@ -119,12 +115,9 @@ The base URL is `http://localhost:8020`. Browser login sets an Ed25519-signed, 1
 | `POST /api/transactions/transfer` | Takes `from_account_id`, `to_account_id`, and the transaction fields below. The caller must own the source wallet. The destination may belong to another user. Returns `201` with the posted transaction. |
 | `GET /api/transactions/{id}` | Gets a transaction when the caller owns an account on one of its ledger entries. |
 | `POST /api/transactions/{id}/reversal` | Lets the recipient return a posted transfer if their wallet has sufficient funds. Preserves the original ledger entries. |
-| `GET /api/payments` | Lists the caller's Stripe payments and refund status, newest first. Pass `limit` and the previous page's `next_cursor` to continue. |
-| `POST /api/payments` | Takes a UUID `request_id`, `amount_minor`, `currency`, and the owned wallet's `account_id`. Returns a Stripe Checkout URL. |
-| `POST /api/payments/{id}/refund` | Requests a full refund on a captured payment owned by the caller. |
-| `POST /api/payments/{id}/cancel` | Expires an open Stripe Checkout session owned by the caller. |
-| `POST /api/payments/{id}/refresh` | Retrieves the status of a pending Checkout session owned by the caller and updates the local payment from Stripe's response. |
-| `POST /api/webhooks/stripe` | Processes signed Stripe events for Checkout and refunds. |
+| `GET /api/demo-banks` | Lists the simulated Indian banks and the caller's links. |
+| `POST /api/demo-bank-links` | Links a `bank_code` to a caller-owned, active INR `wallet_id`. Repeating the same request returns the existing link. |
+| `DELETE /api/demo-bank-links/{id}` | Disconnects a link owned by the caller and returns `204`. |
 | `GET /api/fx/quote` | Accepts `base`, `quote`, and `amount_minor`. Returns the rate, converted amount, and whether it can be executed. |
 | `POST /api/fx/convert` | Accepts a UUID `request_id`, `from_account_id`, `to_account_id`, `base`, `quote`, `amount_minor`, and `converted_minor`. Posts an exchange between the caller's wallets at a configured rate. |
 
@@ -178,25 +171,13 @@ Invoke-RestMethod "$api/api/transactions/$($transfer.id)" -WebSession $bobSessio
 
 Alice should have `7500` (₹75.00), and Bob should have `2000` (₹20.00). Alice's history shows her deposit and transfer. Bob can retrieve the transfer because his wallet was credited.
 
-### Test wallet top-ups and refunds
+### Try a wallet payment and a demo bank link
 
-1. Run `make migrate-payments-up` and set a Stripe test-mode secret key as `STRIPE_SECRET_KEY` in the API terminal.
-2. In a separate terminal, run `stripe listen --all-snapshot --forward-to http://localhost:8020/api/webhooks/stripe` and leave it running. Set its signing secret in the terminal that runs the wallet API as `STRIPE_WEBHOOK_SECRET`, then start or restart the API. If you use `--events` in PowerShell, quote the entire comma-separated list as one argument.
-3. Sign in at `http://localhost:8020`, open **Payments**, and choose the wallet to fund under **Add funds**. Complete checkout with a test card. When the payment shows **Wallet credited**, check the available balance and the wallet's transaction history. Choose **Check status** if the payment is still pending. [Stripe test cards](https://docs.stripe.com/testing)
-4. Request a full refund from the same payment. The wallet balance decreases before the refund is sent to Stripe. If the wallet has insufficient funds, add funds and retry. If Stripe confirms that the refund failed or was canceled, Ledgerline restores the amount.
-5. For cancellation, return from a second checkout before paying and choose **Cancel** beside the pending payment. [Stripe Checkout cancellation](https://docs.stripe.com/api/checkout/sessions/expire)
+Apply `make migrate-accounts-up` and restart with `make api`. Sign in, open **Banks**, choose a demo bank and an active INR wallet, and choose **Connect demo bank**. Each link gets a generated reference. The form accepts bank and wallet selections. Demo links have no balance and perform no bank deposits or withdrawals.
 
-A signed webhook or a server-side Stripe status check confirms that Checkout was paid. The payment stores its destination wallet and the ledger credits it once, even if both confirmations arrive. Only payments created with a wallet ID are eligible, so earlier Checkout records retain their original balance history. Wallet funding is enabled with Stripe test keys. Stripe lists restrictions for products that store value. [Stripe restricted businesses](https://stripe.com/legal/restricted-businesses)
+Open **Payments**, choose your source wallet, and select **Pay a wallet**. Enter the recipient's wallet ID and the amount. The wallets must use the same currency. The API verifies the sender from their session, checks wallet ownership and available funds, and posts both balance changes in one database transaction. The same payment reference returns the original transaction on replay. **Recent transfers** shows the resulting debit or credit.
 
-Wallet funding and refund coordination lives in `payments/internal/transactions`. The wallet API calls the account ledger in-process. Pending work is stored in the payments database, and retries use stable ledger references across the payment and account databases. An ambiguous provider outcome can leave a refund marked **Needs review** with funds reserved. Checkout errors use RFC 7807 problem details. [Wallet Payments OpenAPI](api/openapi-wallet-payments.yaml)
-
-### Stripe provider integration
-
-The wallet API runs the provider integration in-process under `api/internal/psp`. The `Provider` interface covers hosted Checkout, authorization verification, capture, cancellation, refunds, and status reads. Cards are entered on Stripe's hosted page. The service accepts signed webhooks and keeps the API key and webhook signing secret in the server environment. [Stripe hosted Checkout](https://docs.stripe.com/payments/checkout)
-
-Run `make migrate-payments-up` before restarting the API. To try separate authorization and capture, set `$env:STRIPE_MANUAL_CAPTURE = 'true'` in the PowerShell terminal that runs `make api`, then complete a new test top-up. The server verifies the authorization's PaymentIntent, amount, currency, and local payment reference before capturing. The wallet credits only after Stripe confirms capture. By default Stripe captures automatically. Each payment stores its capture mode so an in-flight payment retains its mode across restarts. [Stripe capture API](https://docs.stripe.com/api/payment_intents/capture)
-
-The Stripe SDK uses a custom HTTP client with a two-second attempt deadline, a seven-second operation deadline, and blocked redirects. Transient failures can trigger up to two retries with backoff when a mutation carries a stable provider idempotency key. Reads make one attempt. A circuit opens for 30 seconds after five consecutive upstream failures, then allows a recovery probe. Provider error bodies stay internal. Run `go test ./api/internal/psp` for the fake-Stripe HTTP contract tests.
+For local test funds, start the API with `ENABLE_DEMO_LEDGER=true` and use **Overview → Demo funds**. The dashboard runs its own ledger payment flow, and the wallet API leaves the legacy Stripe adapter unmounted.
 
 ### Test an exchange
 
@@ -243,7 +224,7 @@ The outbox is a PostgreSQL table that queues events in the same commit as the as
 | `balance.updated` | The stored available balance changed, with one event for each side of a posted movement. |
 | `transaction.failed` | Posting rolled back and the separate failure record was written. |
 
-On delivery errors, the worker records the error and schedules a retry with exponential backoff. A send that succeeds before the database records it as published can be repeated. The Kafka consumer group `wallet-activity-v1` stores events in `accounts.consumed_wallet_events`, deduplicates by `event_id`, and commits each Kafka offset after the database write. The separate payments outbox is currently populated by the payments smoke command. Checkout and refunds advance through Stripe webhooks.
+On delivery errors, the worker records the error and schedules a retry with exponential backoff. A send that succeeds before the database records it as published can be repeated. The Kafka consumer group `wallet-activity-v1` stores events in `accounts.consumed_wallet_events`, deduplicates by `event_id`, and commits each Kafka offset after the database write. The separate payments outbox is currently populated by the payments smoke command.
 
 ## Development and verification
 
@@ -288,7 +269,7 @@ go run ./gateway
 
 In a third terminal, check readiness with `Invoke-RestMethod http://localhost:8022/readyz`. The bundled [gateway configuration](gateway/routes.json) forwards registration, login, logout, refresh, and JWKS requests publicly. Profile and admin profile requests require a valid Ed25519 access JWT. Requests can use a bearer token or the `wallet_session` cookie. The gateway strips caller-supplied identity headers and adds a verified UUID in `X-User-ID` and comma-separated roles in `X-User-Roles` on protected routes. Identity still applies its own authorization rules.
 
-Set `GATEWAY_CONFIG` to a JSON file based on the bundled configuration to change upstreams, routes, origins, or limits. Every route specifies an HTTP method, a path with an optional final `{id}` segment, a named upstream, and `public` or `required` auth mode. Restart the gateway after editing the file. `GATEWAY_HTTP_ADDR` overrides the listener address. The gateway also exposes the Phase 7 payment records. The wallet dashboard and Stripe Checkout run on `8020`.
+Set `GATEWAY_CONFIG` to a JSON file based on the bundled configuration to change upstreams, routes, origins, or limits. Every route specifies an HTTP method, a path with an optional final `{id}` segment, a named upstream, and `public` or `required` auth mode. Restart the gateway after editing the file. `GATEWAY_HTTP_ADDR` overrides the listener address. The standalone gateway exposes the Phase 7 payment records. The wallet dashboard and its ledger transfer endpoints run on `8020`.
 
 The gateway accepts a valid `X-Correlation-ID` or generates a new one, and sends it to the upstream and back to the client. Its defaults allow CORS from the local wallet origins, cap request bodies at 64 KiB, and give upstream requests eight seconds. The gateway refreshes JWKS every 30 seconds and stops accepting protected requests if verification keys have been unavailable for five minutes. `/readyz` reflects key availability. Use an HTTPS upstream and JWKS URL outside a local trusted network.
 
@@ -331,7 +312,7 @@ The payment service uses `PAYMENTS_DATABASE_URL` and `PAYMENTS_HTTP_ADDR`. Check
 | `PATCH /api/payments/{id}` | Updates the description while the owned record is pending. |
 | `DELETE /api/payments/{id}` | Cancels an owned pending record and preserves its history. |
 
-The service returns `application/problem+json` for validation, authorization, and service errors. Phase 7 persists core payment records. Card payments continue through Stripe Checkout in the wallet API. [Core payment OpenAPI](payments/openapi.yaml)
+The service returns `application/problem+json` for validation, authorization, and service errors. Phase 7 persists core payment records. The wallet dashboard posts payments through the accounts ledger. [Core payment OpenAPI](payments/openapi.yaml)
 
 The gateway verifies the user token, then generates a 30-second Ed25519 service JWT for the payment service with the verified user ID, payment audience, HTTP method, and path. Paymentd verifies it with the gateway public key and scopes every resource query to its signed subject. Keep the signing seed in the gateway. When deploying on Kubernetes, use mTLS between workloads as well as service-token verification. mTLS authenticates the connecting workload and protects the transport, while the service token identifies the delegated user.
 
@@ -373,16 +354,16 @@ go test -count=1 -v ./account/...
 
 The integration tests write sample rows to the configured database. They check wallet creation, transfers, insufficient funds, idempotent replay, currency mismatch, concurrent transfers, immutable entries, rejection of unbalanced postings, and balance reconciliation. They skip if `ACCOUNTS_DATABASE_URL` is unset or the database cannot be reached, so check the output for `SKIP` when verifying database coverage. Set `PAYMENTS_DATABASE_URL` and run `go test -v ./api -run TestStripeCheckoutAndRefundWithDatabase` to exercise the payments database with a simulated Stripe gateway.
 
-With Docker running, the wallet funding integration test starts PostgreSQL, migrates both databases, and simulates Stripe. It covers wallet ownership, duplicate confirmations, recovery after a ledger write, cursor pagination, and refund debits and restorations.
+With Docker running, the wallet payment integration test starts PostgreSQL and covers bank link ownership, replay, disconnection, spoofed identity headers, and transfer balances.
 
 ```powershell
-go test -tags integration -count=1 -v ./api -run TestStripeWalletFundingPostgres
+go test -tags integration -count=1 -v ./api -run TestDemoBankLinksAndWalletPayments
 ```
 
 ## Current limits
 
 - Passwords use Argon2id PHC hashes with 32 MiB of memory, two iterations, and one lane. Successful logins upgrade legacy SHA-256 and PBKDF2 hashes. A refresh family expires 30 days after login. An issued access JWT normally remains valid for up to 15 minutes after logout or family revocation.
 - Wallet entries post immediately. Pending-balance authorizations and bank payouts are future work.
-- Stripe refunds are full refunds. A transfer reversal is a separate ledger credit and debit initiated by the original recipient. The recipient needs enough funds at the time of reversal.
+- A transfer reversal is a separate ledger credit and debit initiated by the original recipient. The recipient needs enough funds at the time of reversal.
 
 See [PROGRESS.md](PROGRESS.md) for the implementation checklist and planned work.

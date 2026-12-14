@@ -39,6 +39,17 @@ type ConsumedWalletEvent struct {
 	ReceivedAt  time.Time `json:"received_at"`
 }
 
+type DemoBank struct {
+	Code string `json:"code"`
+	Name string `json:"name"`
+}
+
+type DemoBankLink struct {
+	ID       uuid.UUID `json:"id"`
+	WalletID uuid.UUID `json:"wallet_id"`
+	BankCode string    `json:"bank_code"`
+}
+
 type IdempotencyKey struct {
 	ID          uuid.UUID  `json:"id"`
 	Scope       string     `json:"scope"`

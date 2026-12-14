@@ -101,18 +101,6 @@ func configurePayments(ctx context.Context, mux *http.ServeMux, auth *identity.S
 	return func() { stop(); <-done; pool.Close() }, nil
 }
 
-func paymentError(w http.ResponseWriter, status int, message string) {
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(struct {
-		Type   string `json:"type"`
-		Title  string `json:"title"`
-		Status int    `json:"status"`
-		Detail string `json:"detail"`
-		Error  string `json:"error"`
-	}{"about:blank", http.StatusText(status), status, message, message})
-}
-
 func providerError(w http.ResponseWriter, err error, message string) {
 	status := http.StatusBadGateway
 	switch {
